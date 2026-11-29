@@ -80,6 +80,21 @@ class MeshCoreOneReactionsTest {
     }
 
     @Test
+    fun `the name-first channel order from MeshCore One 1_4_1 is read too`() {
+        // Their docs/Reactions.md: "@[AlphaNode]👍\nb45pc4ek"; accept both orders.
+        val parsed = assertNotNull(MeshCoreOneReactions.parse("@[AlphaNode]👍\nb45pc4ek"))
+        assertEquals("👍", parsed.emoji)
+        assertEquals("AlphaNode", parsed.targetSenderName)
+        assertEquals("b45pc4ek", parsed.targetHash)
+        val old = assertNotNull(MeshCoreOneReactions.parse("👍@[AlphaNode]\nb45pc4ek"))
+        assertEquals(parsed, old)
+        assertEquals("Bob [x]", MeshCoreOneReactions.parse("@[Bob [x]]🔥\nb45pc4ek")?.targetSenderName)
+        assertNull(MeshCoreOneReactions.parse("@[]👍\nb45pc4ek"))
+        assertNull(MeshCoreOneReactions.parse("@[Bob]\nb45pc4ek"))
+        assertNull(MeshCoreOneReactions.parse("@[Bob]ok\nb45pc4ek"))
+    }
+
+    @Test
     fun `an ordinary message that mentions somebody is not a reaction`() {
         // The failure that matters: a false positive HIDES what somebody
         // typed. "@[Name]" is the ecosystem's mention syntax and appears

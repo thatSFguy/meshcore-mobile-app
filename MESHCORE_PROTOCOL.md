@@ -1097,7 +1097,7 @@ read it. At least two are live:
 | Client | Wire format | Target hash |
 |---|---|---|
 | [MeshCore Open](https://github.com/zjs81/meshcore-open) (and forks) | `r:HHHH:II` | Dart `String.hashCode`, 16 bits |
-| [MeshCore One](https://github.com/Avi0n/MeshCoreOne) | `{emoji}@[{sender}]\n{hash}` | SHA-256(text + LE timestamp), 40 bits |
+| [MeshCore One](https://github.com/Avi0n/MeshCoreOne) | `@[{sender}]{emoji}\n{hash}` (before its 1.4.1: `{emoji}@[{sender}]\n{hash}`; both read) | SHA-256(text + LE timestamp), 40 bits |
 
 This app **reads both** and **sends MeshCore Open's**. Being open about why, since it is a choice
 and not a technical verdict: MeshCore One's hash is the better design — reproducible from any

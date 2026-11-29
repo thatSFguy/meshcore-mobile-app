@@ -10,6 +10,7 @@ package io.github.thatsfguy.meshcore.protocol
  *  - [Reactions] — `r:HHHH:II`, from MeshCore Open. What this app SENDS,
  *    and what its forks (Meshtrax, SigurdOS) understand.
  *  - this one — `{emoji}@[{sender}]\n{hash}`, from **MeshCore One**
+ *    (since its 1.4.1, `@[{sender}]{emoji}\n{hash}`; both are read)
  *    (`Avi0n/MeshCoreOne`, `docs/Reactions.md`, a document explicitly
  *    written for interoperability). Understood here, not emitted.
  *
@@ -66,6 +67,17 @@ object MeshCoreOneReactions {
         val hash = normaliseHash(trimmed.substring(newline + 1).trim()) ?: return null
 
         // Channel form carries the target's sender name in brackets.
+        // Since MeshCore One 1.4.1 the name comes first: `@[{sender}]{emoji}`.
+        // Its docs ask clients to accept both orders. The emoji holds no
+        // `]`, so the last one closes the name.
+        if (head.startsWith("@[")) {
+            val close = head.lastIndexOf(']')
+            if (close < 2) return null
+            val name = head.substring(2, close)
+            if (name.isBlank()) return null
+            val emoji = head.substring(close + 1).trim().takeIf { isEmojiOnly(it) } ?: return null
+            return Parsed(emoji, name, hash)
+        }
         val marker = head.indexOf("@[")
         if (marker < 0) {
             val emoji = head.takeIf { isEmojiOnly(it) } ?: return null
