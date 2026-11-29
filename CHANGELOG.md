@@ -11,6 +11,15 @@ Every entry describes what is in **that tagged build**. A feature that landed af
 belongs in the next section, not this one — 0.3.0 was once credited with four features that
 shipped after it, which misled nobody so much as the author, three months later.
 
+## 0.11.6
+
+**Fixes**
+- **Reactions from MeshCore One and MeshMonitor showed as raw text.** Since MeshCore One 1.4.1,
+  a channel reaction puts the name first (`@[Name]👍` and a code on the next line), and
+  MeshMonitor and MeshCore Open followed. Only the older order (`👍@[Name]`) was recognised, so
+  these arrived as a message reading like wire text. Both orders now land on the message they
+  react to.
+
 ## 0.11.5
 
 **Fixes**

@@ -90,6 +90,10 @@ fun AboutSection(vm: MeshCoreViewModel) {
  * is a changelog you can't read in the field.
  */
 private val CHANGELOG: List<Pair<String, List<String>>> = listOf(
+    "0.11.6" to listOf(
+        "Reactions from MeshCore One 1.4.1 and later, and from MeshMonitor, land on their " +
+            "message instead of showing as raw text.",
+    ),
     "0.11.5" to listOf(
         "Message privately: a request from someone you had answered before 0.11.4 offers Accept " +
             "and Decline again.",
