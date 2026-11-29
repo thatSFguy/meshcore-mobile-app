@@ -1,5 +1,7 @@
 package io.github.thatsfguy.meshcore.messaging
 
+import io.github.thatsfguy.meshcore.crypto.Sha256
+import io.github.thatsfguy.meshcore.protocol.MeshCoreOneReactions
 import io.github.thatsfguy.meshcore.protocol.Reactions
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -88,6 +90,38 @@ class MessageBookTest {
         val rows = b.thread(ch)
         assertEquals(1, rows.size, "the reaction must not land as a line of text")
         assertEquals(mapOf(Reactions.ALL[0] to 1), rows[0].reactions)
+    }
+
+    @Test
+    fun meshCoreOneReactionsAttachInBothChannelOrders() {
+        // iOS reads reactions only through this book; MeshCore One sends
+        // "@[Bob]👍\nhash" since its 1.4.1 and "👍@[Bob]\nhash" before.
+        val b = book()
+        b.receive(ch, true, "Bob", "lunch at noon?", 1_700_000_000, "k1")
+        val hash = MeshCoreOneReactions.targetHash("lunch at noon?", 1_700_000_000, Sha256::hash)
+        assertEquals(MessageBook.Inbound.Reacted, b.receive(ch, true, "Ann", "@[Bob]👍\n$hash", 1_700_000_005, "r1"))
+        assertEquals(MessageBook.Inbound.Reacted, b.receive(ch, true, "Cy", "👍@[Bob]\n$hash", 1_700_000_006, "r2"))
+        val rows = b.thread(ch)
+        assertEquals(1, rows.size, "the reactions must not land as lines of text")
+        assertEquals(mapOf("👍" to 2), rows[0].reactions)
+    }
+
+    @Test
+    fun aMeshCoreOneReactionNamingAnotherAuthorIsConsumedWithoutLanding() {
+        val b = book()
+        b.receive(ch, true, "Bob", "lunch at noon?", 1_700_000_000, "k1")
+        val hash = MeshCoreOneReactions.targetHash("lunch at noon?", 1_700_000_000, Sha256::hash)
+        assertEquals(MessageBook.Inbound.Consumed, b.receive(ch, true, "Ann", "@[Dee]👍\n$hash", 1_700_000_005, "r1"))
+        assertEquals(emptyMap(), b.thread(ch).single().reactions)
+    }
+
+    @Test
+    fun aMeshCoreOneDirectReactionAttaches() {
+        val b = book()
+        b.receive(dm, false, null, "ok?", 1_700_000_000, "k1")
+        val hash = MeshCoreOneReactions.targetHash("ok?", 1_700_000_000, Sha256::hash)
+        assertEquals(MessageBook.Inbound.Reacted, b.receive(dm, false, null, "🔥\n$hash", 1_700_000_005, "r1"))
+        assertEquals(mapOf("🔥" to 1), b.thread(dm).single().reactions)
     }
 
     @Test

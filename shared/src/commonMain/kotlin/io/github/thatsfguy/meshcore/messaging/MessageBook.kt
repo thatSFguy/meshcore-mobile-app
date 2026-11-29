@@ -1,6 +1,8 @@
 package io.github.thatsfguy.meshcore.messaging
 
+import io.github.thatsfguy.meshcore.crypto.Sha256
 import io.github.thatsfguy.meshcore.presentation.Inbox
+import io.github.thatsfguy.meshcore.protocol.MeshCoreOneReactions
 import io.github.thatsfguy.meshcore.protocol.MessageRepeats
 import io.github.thatsfguy.meshcore.protocol.ReactionRouting
 import io.github.thatsfguy.meshcore.protocol.Reactions
@@ -172,7 +174,19 @@ class MessageBook(
         arrivalHashWidth: Int? = null,
     ): Inbound {
         val reaction = Reactions.parse(text)
-        if (reaction != null) return applyReaction(threadKey, isChannel, reaction, contentKey)
+        if (reaction != null) {
+            return applyReaction(threadKey, isChannel, reaction.emoji, contentKey) { candidates ->
+                ReactionRouting.target(candidates, reaction.targetHash, isChannel)
+            }
+        }
+        // MeshCore One's format (either channel order), as Android's
+        // MessageRepository reads it.
+        val theirs = MeshCoreOneReactions.parse(text)
+        if (theirs != null) {
+            return applyReaction(threadKey, isChannel, theirs.emoji, contentKey) { candidates ->
+                MeshCoreOneReactions.target(candidates, theirs, isChannel, Sha256::hash)
+            }
+        }
 
         if (contentKey != null) {
             val held = _messages.value.indexOfFirst { it.threadKey == threadKey && it.contentKey == contentKey }
@@ -447,8 +461,9 @@ class MessageBook(
     private fun applyReaction(
         threadKey: String,
         isChannel: Boolean,
-        reaction: Reactions.Reaction,
+        emoji: String,
         contentKey: String?,
+        resolve: (List<ReactionRouting.Candidate>) -> ReactionRouting.Candidate?,
     ): Inbound {
         // A retried reaction is the same reaction; count it once.
         if (!seenReactions.firstSight(contentKey)) return Inbound.Consumed
@@ -459,13 +474,12 @@ class MessageBook(
             .take(ReactionRouting.SEARCH_WINDOW)
             .map { ReactionRouting.Candidate(it.id, it.timestamp, it.senderName, it.text, it.outgoing) }
             .toList()
-        val target = ReactionRouting.target(candidates, reaction.targetHash, isChannel)
-            ?: return Inbound.Consumed
+        val target = resolve(candidates) ?: return Inbound.Consumed
         val i = rows.indexOfFirst { it.id == target.id }
         val old = rows[i]
-        val count = (old.reactions[reaction.emoji] ?: 0) + 1
+        val count = (old.reactions[emoji] ?: 0) + 1
         _messages.value = rows.toMutableList().also {
-            it[i] = old.copy(reactions = old.reactions + (reaction.emoji to count))
+            it[i] = old.copy(reactions = old.reactions + (emoji to count))
         }
         bumpUnread(threadKey)
         return Inbound.Reacted

@@ -7,6 +7,14 @@ Android's notes are in the repository's top-level `CHANGELOG.md`.
 
 Every entry describes what is in **that tagged build**.
 
+## 0.2.3
+
+**Fixes**
+- **Reactions from MeshCore One and MeshMonitor showed as raw text.** Only MeshCore Open's
+  `r:` reactions were recognised. MeshCore One's are now read too, in both of its channel
+  orders (`@[Name]👍`, used since its 1.4.1, and the older `👍@[Name]`), and in DMs, and land
+  on the message they react to, as on Android.
+
 ## 0.2.2
 
 **Fixes**
