@@ -11,6 +11,34 @@ Every entry describes what is in **that tagged build**. A feature that landed af
 belongs in the next section, not this one — 0.3.0 was once credited with four features that
 shipped after it, which misled nobody so much as the author, three months later.
 
+## 0.11.7
+
+**Fixes**
+- **Re-routing a repeater that stopped answering signed in again instead of finding a route.**
+  When a signed-in node went quiet, the app probed with a blank-password login, then signed in
+  with your saved password, re-using the same route each time. Signing in cannot change a
+  route, and the node never forgot you. Now the request is simply asked again by flood after
+  the stored route is cleared, which gets the answer and a fresh route in both directions in
+  one round trip. Your password is never sent by a retry.
+- **Signing in to a distant node could not be cancelled.** Cancel and Back were locked until
+  every attempt timed out. Both now work, and stop the sign-in, so it can't keep cancelling the
+  radio's reply to whatever you went to check instead. Leaving a screen mid-fetch no longer
+  reports the node as unreachable.
+- **Sign-ins gave up on answers that were on their way, and flooded late.** Each attempt waited
+  barely longer than the radio's own estimate; it now waits the same round trip as other
+  requests. The second attempt (not the third) clears the route and floods.
+- **A request already sent as a flood was flooded again** by the retry, twenty seconds to learn
+  nothing. It now stops.
+- **The app could describe a route the radio no longer used.** A route reset was not reflected
+  in the app, and a second route change within 30 s of the first was ignored.
+- **In a conversation, ⋮ → Routing / paths opened the contact sheet**, where Routing had to be
+  tapped again. It opens Routing directly.
+
+**Diagnostics**
+- With the diagnostics log on, every request to a node is numbered with how it was sent, how
+  long the app waited and how it ended; each sign-in attempt and re-route step is logged; route
+  changes are logged hop by hop; and the radio's clock offset is logged on every connect.
+
 ## 0.11.6
 
 **Fixes**

@@ -90,6 +90,16 @@ fun AboutSection(vm: MeshCoreViewModel) {
  * is a changelog you can't read in the field.
  */
 private val CHANGELOG: List<Pair<String, List<String>>> = listOf(
+    "0.11.7" to listOf(
+        "A repeater that stops answering is asked again by flood, which finds a new route, " +
+            "instead of being signed into again. Retries never send your password.",
+        "Signing in can be cancelled, and leaving a screen mid-fetch no longer reports the node " +
+            "as unreachable.",
+        "Sign-ins wait long enough for a distant node and flood on the second attempt; a request " +
+            "already sent as a flood is not sent again.",
+        "Conversation ⋮ → Routing / paths opens the routing sheet directly.",
+        "Diagnostics log each request, sign-in attempt, re-route step and route change.",
+    ),
     "0.11.6" to listOf(
         "Reactions from MeshCore One 1.4.1 and later, and from MeshMonitor, land on their " +
             "message instead of showing as raw text.",
