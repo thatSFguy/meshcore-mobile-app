@@ -368,6 +368,9 @@ class MeshCoreEngine(
     private var transport: Transport? = null
     private var rxJob: Job? = null
     private var stateJob: Job? = null
+    /** Over-the-air requests awaiting a node's reply — diagnostics only. */
+    private val air = AirRequests(log = { log(it) })
+
     private val commandMutex = Mutex()
 
     /** One CLI exchange at a time; see [sendCliAndAwaitReply]. */
@@ -534,6 +537,14 @@ class MeshCoreEngine(
                 if (skew > 30 || skew < -30) {
                     sendAndAwait(Frames.setDeviceTime(nowSeconds())) { it is DeviceEvent.Ok }
                     log("Radio clock skew ${skew}s — corrected")
+                } else {
+                    // Logged even when left alone. A repeater keeps ONE
+                    // replay timestamp per client: CLI text carries the
+                    // PHONE's clock, logins and requests the RADIO's
+                    // (simple_repeater/MyMesh.cpp:676 vs :709). With the
+                    // phone ahead, a CLI command makes the node silently
+                    // drop requests for up to this many seconds.
+                    log("Radio clock skew ${skew}s (phone minus radio) — within ±30 s, left alone")
                 }
             }
 
@@ -1479,30 +1490,55 @@ class MeshCoreEngine(
             _events.first { it is DeviceEvent.LoginSuccess || it is DeviceEvent.LoginFail }
         }
 
-        val sent = sendAndAwait(
-            Frames.sendLogin(repeaterPubKey, password),
-            timeoutMs = 10_000,
-        ) { it is DeviceEvent.Sent } as? DeviceEvent.Sent
+        // Described, never quoted: the ledger only ever learns whether
+        // the password was blank, which is the free ACL probe.
+        val ticket = air.begin(
+            if (password.isEmpty()) "login (blank password)" else "login (password)",
+            repeaterPubKey,
+        )
+        var result = AirRequests.CANCELLED
+        try {
+            val sent = sendAndAwait(
+                Frames.sendLogin(repeaterPubKey, password),
+                timeoutMs = 10_000,
+            ) { it is DeviceEvent.Sent } as? DeviceEvent.Sent
 
-        if (sent == null) {
+            if (sent == null) {
+                outcome.cancel()
+                result = AirRequests.NOT_SENT
+                return@coroutineScope LoginOutcome.NoAnswer
+            }
+
+            val budget = sent.timeoutMs.coerceIn(MIN_LOGIN_WAIT_MS, MAX_LOGIN_WAIT_MS)
+            air.sent(ticket, sent.isFlood, sent.timeoutMs, budget)
+            val ev = withTimeoutOrNull(budget) { outcome.await() }
             outcome.cancel()
-            return@coroutineScope LoginOutcome.NoAnswer
-        }
-
-        val budget = sent.timeoutMs.coerceIn(MIN_LOGIN_WAIT_MS, MAX_LOGIN_WAIT_MS)
-        val ev = withTimeoutOrNull(budget) { outcome.await() }
-        outcome.cancel()
-        when (ev) {
-            is DeviceEvent.LoginSuccess ->
-                LoginOutcome(
-                    accepted = true,
-                    isAdmin = ev.permissions == PERMISSION_ADMIN,
-                    answered = true,
-                    permissions = ev.permissions,
-                    aclPermissions = ev.aclPermissions,
-                )
-            is DeviceEvent.LoginFail -> LoginOutcome.Rejected
-            else -> LoginOutcome.NoAnswer
+            when (ev) {
+                is DeviceEvent.LoginSuccess -> {
+                    result = if (ev.permissions == PERMISSION_ADMIN) {
+                        "accepted as admin"
+                    } else {
+                        "accepted, not admin"
+                    }
+                    LoginOutcome(
+                        accepted = true,
+                        isAdmin = ev.permissions == PERMISSION_ADMIN,
+                        answered = true,
+                        permissions = ev.permissions,
+                        aclPermissions = ev.aclPermissions,
+                    )
+                }
+                is DeviceEvent.LoginFail -> {
+                    result = "rejected"
+                    LoginOutcome.Rejected
+                }
+                else -> {
+                    result = AirRequests.NO_ANSWER
+                    LoginOutcome.NoAnswer
+                }
+            }
+        } finally {
+            air.finish(ticket, result)
         }
     }
 
@@ -1547,6 +1583,14 @@ class MeshCoreEngine(
             if (route == SendRetry.Route.ResetAndFlood) {
                 runCatching { resetPath(repeaterPubKey) }
             }
+            log(
+                "[Login] ${AirRequests.nodeLabel(repeaterPubKey)} attempt ${attempt + 1}/$maxAttempts · " +
+                    when {
+                        route == SendRetry.Route.ResetAndFlood -> "path reset first, so it floods"
+                        hasStoredPath -> "over the stored path"
+                        else -> "no stored path, so it floods"
+                    },
+            )
             last = sendLogin(repeaterPubKey, password)
             if (last.accepted || last.answered) return last
         }
@@ -1606,9 +1650,16 @@ class MeshCoreEngine(
         request: suspend () -> T?,
     ): T? {
         val hasPassword = !password.isNullOrBlank()
+        val node = AirRequests.nodeLabel(repeaterPubKey)
         var stage = PathRecovery.Stage.Initial
         while (true) {
-            request()?.let { return it }
+            request()?.let {
+                if (stage != PathRecovery.Stage.Initial) {
+                    log("[Recovery] $node answered after $stage")
+                }
+                return it
+            }
+            log("[Recovery] $node request unanswered at $stage")
 
             // Escalate until a repair reports success. PathRecovery only
             // ever moves forwards and Exhausted is absorbing, so this
@@ -1616,7 +1667,14 @@ class MeshCoreEngine(
             var repaired = false
             while (!repaired) {
                 stage = PathRecovery.escalate(stage, hasPassword)
-                if (stage == PathRecovery.Stage.Exhausted) return null
+                if (stage == PathRecovery.Stage.Exhausted) {
+                    log(
+                        "[Recovery] $node exhausted" +
+                            if (hasPassword) "" else " (no saved password, so no re-login)",
+                    )
+                    return null
+                }
+                log("[Recovery] $node → $stage")
                 onStage(stage)
                 repaired = when (stage) {
                     PathRecovery.Stage.PathReset ->
@@ -1627,7 +1685,14 @@ class MeshCoreEngine(
                         }.getOrDefault(false)
                     else -> false
                 }
-                if (repaired) log("Path recovery: $stage repaired the route")
+                // "Answered", not "repaired the route": a blank-password
+                // probe answering proves we are in the node's ACL and
+                // that a flood reached it — not that the request that
+                // failed will now succeed. The next line says whether it did.
+                log(
+                    "[Recovery] $node $stage " +
+                        if (repaired) "answered; asking again" else "got no answer",
+                )
             }
         }
     }
@@ -1643,7 +1708,15 @@ class MeshCoreEngine(
     }
 
     suspend fun requestStatus(repeaterPubKey: ByteArray) {
-        sendOnly(Frames.sendStatusRequest(repeaterPubKey))
+        // Nothing waits for this one, but the radio still clears its
+        // pending reply for it — so it is logged as superseding anything
+        // in flight, and closed at once.
+        val ticket = air.begin("status (not waited for)", repeaterPubKey)
+        try {
+            sendOnly(Frames.sendStatusRequest(repeaterPubKey))
+        } finally {
+            air.finish(ticket, "handed to the radio")
+        }
     }
 
     /**
@@ -1663,6 +1736,8 @@ class MeshCoreEngine(
         // wait a user actually sits through.
         val status = sendThenAwait(
             timeoutMs = timeoutMs,
+            kind = "status",
+            nodeKey = repeaterPubKey,
             onSent = onSent,
             buildFrame = { Frames.sendStatusRequest(repeaterPubKey) },
         ) { event, _ ->
@@ -1694,6 +1769,8 @@ class MeshCoreEngine(
         val body = binaryRequest(
             Frames.sendBinaryRequest(repeaterPubKey, AccessList.requestPayload()),
             timeoutMs = timeoutMs,
+            kind = "access list",
+            nodeKey = repeaterPubKey,
             onSent = onSent,
         ) ?: return null
         return AccessList.parseBinary(body)
@@ -1715,6 +1792,8 @@ class MeshCoreEngine(
         val body = binaryRequest(
             Frames.sendBinaryRequest(repeaterPubKey, OwnerInfo.requestPayload()),
             timeoutMs = timeoutMs,
+            kind = "owner info",
+            nodeKey = repeaterPubKey,
             onSent = onSent,
         ) ?: return null
         return OwnerInfo.parse(body)
@@ -1748,6 +1827,8 @@ class MeshCoreEngine(
                 request.payload(crypto.randomBytes(Neighbours.NONCE_BYTES)),
             ),
             timeoutMs = timeoutMs,
+            kind = "neighbours (offset ${request.offset})",
+            nodeKey = repeaterPubKey,
             onSent = onSent,
         ) ?: return null
         return Neighbours.parse(body, request)
@@ -1777,6 +1858,8 @@ class MeshCoreEngine(
         val body = binaryRequest(
             Frames.sendBinaryRequest(pubKey, byteArrayOf(Codes.REQ_TYPE_GET_TELEMETRY.toByte(), 0, 0, 0, 0)),
             timeoutMs = timeoutMs,
+            kind = "telemetry",
+            nodeKey = pubKey,
             onSent = onSent,
         ) ?: return emptyList()
         return CayenneLpp.parse(body)
@@ -2647,36 +2730,44 @@ class MeshCoreEngine(
         val pump = launch(start = CoroutineStart.UNDISPATCHED) {
             events.collect { if (it is DeviceEvent.BinaryResponse) replies.trySend(it.payload) }
         }
-        val sent = sendAndAwait(
-            Frames.sendAnonRequest(
-                repeaterPubKey,
-                Codes.ANON_REQ_TYPE_REGIONS,
-                replyPath,
-                replyHopCount,
-                width,
-            ),
-            timeoutMs = 10_000,
-        ) { it is DeviceEvent.Sent } as? DeviceEvent.Sent
+        val ticket = air.begin("regions (anonymous)", repeaterPubKey)
+        var outcome = AirRequests.CANCELLED
+        try {
+            val sent = sendAndAwait(
+                Frames.sendAnonRequest(
+                    repeaterPubKey,
+                    Codes.ANON_REQ_TYPE_REGIONS,
+                    replyPath,
+                    replyHopCount,
+                    width,
+                ),
+                timeoutMs = 10_000,
+            ) { it is DeviceEvent.Sent } as? DeviceEvent.Sent
 
-        val body = if (sent == null) {
-            null
-        } else {
-            // The radio's own airtime estimate is the best wait; bound it.
-            val wait = (sent.timeoutMs + REGION_REPLY_GRACE_MS).coerceIn(5_000, timeoutMs)
-            withTimeoutOrNull(wait) {
-                var match: ByteArray? = null
-                for (payload in replies) {
-                    if (binaryResponseTag(payload) == sent.ackHash) {
-                        match = binaryResponseBody(payload)
-                        break
+            val body = if (sent == null) {
+                outcome = AirRequests.NOT_SENT
+                null
+            } else {
+                // The radio's own airtime estimate is the best wait; bound it.
+                val wait = (sent.timeoutMs + REGION_REPLY_GRACE_MS).coerceIn(5_000, timeoutMs)
+                air.sent(ticket, sent.isFlood, sent.timeoutMs, wait)
+                withTimeoutOrNull(wait) {
+                    var match: ByteArray? = null
+                    for (payload in replies) {
+                        if (binaryResponseTag(payload) == sent.ackHash) {
+                            match = binaryResponseBody(payload)
+                            break
+                        }
                     }
-                }
-                match
+                    match
+                }.also { outcome = if (it != null) AirRequests.ANSWERED else AirRequests.NO_ANSWER }
             }
+            pump.cancel()
+            replies.close()
+            body
+        } finally {
+            air.finish(ticket, outcome)
         }
-        pump.cancel()
-        replies.close()
-        body
     }
 
     /**
@@ -2718,6 +2809,8 @@ class MeshCoreEngine(
      */
     private suspend fun <T> sendThenAwait(
         timeoutMs: Long,
+        kind: String,
+        nodeKey: ByteArray,
         attempt: Int = 1,
         ofAttempts: Int = 1,
         onSent: ((BinaryRequestBudget.InFlight) -> Unit)? = null,
@@ -2731,38 +2824,46 @@ class MeshCoreEngine(
         val pump = launch(start = CoroutineStart.UNDISPATCHED) {
             events.collect { seen.trySend(it) }
         }
-        val sent = sendAndAwait(buildFrame(), timeoutMs = 10_000) {
-            it is DeviceEvent.Sent
-        } as? DeviceEvent.Sent
+        val ticket = air.begin(kind, nodeKey)
+        var outcome = AirRequests.CANCELLED
+        try {
+            val sent = sendAndAwait(buildFrame(), timeoutMs = 10_000) {
+                it is DeviceEvent.Sent
+            } as? DeviceEvent.Sent
 
-        val result = if (sent == null) {
-            null
-        } else {
-            val budget = BinaryRequestBudget.budget(sent.timeoutMs).coerceAtMost(timeoutMs)
-            onSent?.invoke(
-                BinaryRequestBudget.InFlight(
-                    isFlood = sent.isFlood,
-                    estimateMs = sent.timeoutMs,
-                    budgetMs = budget,
-                    attempt = attempt,
-                    ofAttempts = ofAttempts,
-                ),
-            )
-            withTimeoutOrNull(budget) {
-                var found: T? = null
-                for (event in seen) {
-                    val hit = match(event, sent)
-                    if (hit != null) {
-                        found = hit
-                        break
+            val result = if (sent == null) {
+                outcome = AirRequests.NOT_SENT
+                null
+            } else {
+                val budget = BinaryRequestBudget.budget(sent.timeoutMs).coerceAtMost(timeoutMs)
+                air.sent(ticket, sent.isFlood, sent.timeoutMs, budget)
+                onSent?.invoke(
+                    BinaryRequestBudget.InFlight(
+                        isFlood = sent.isFlood,
+                        estimateMs = sent.timeoutMs,
+                        budgetMs = budget,
+                        attempt = attempt,
+                        ofAttempts = ofAttempts,
+                    ),
+                )
+                withTimeoutOrNull(budget) {
+                    var found: T? = null
+                    for (event in seen) {
+                        val hit = match(event, sent)
+                        if (hit != null) {
+                            found = hit
+                            break
+                        }
                     }
-                }
-                found
+                    found
+                }.also { outcome = if (it != null) AirRequests.ANSWERED else AirRequests.NO_ANSWER }
             }
+            pump.cancel()
+            seen.close()
+            result
+        } finally {
+            air.finish(ticket, outcome)
         }
-        pump.cancel()
-        seen.close()
-        result
     }
 
     /**
@@ -2777,11 +2878,15 @@ class MeshCoreEngine(
     private suspend fun binaryRequest(
         frame: ByteArray,
         timeoutMs: Long,
+        kind: String,
+        nodeKey: ByteArray,
         attempt: Int = 1,
         ofAttempts: Int = 1,
         onSent: ((BinaryRequestBudget.InFlight) -> Unit)? = null,
     ): ByteArray? = sendThenAwait(
         timeoutMs = timeoutMs,
+        kind = kind,
+        nodeKey = nodeKey,
         attempt = attempt,
         ofAttempts = ofAttempts,
         onSent = onSent,
@@ -2811,6 +2916,8 @@ class MeshCoreEngine(
         val prefix = pubKey.copyOf(6).toHex()
         return sendThenAwait(
             timeoutMs = timeoutMs,
+            kind = "path discovery",
+            nodeKey = pubKey,
             buildFrame = { Frames.sendPathDiscovery(pubKey) },
         ) { event, _ ->
             (event as? DeviceEvent.PathDiscovered)?.result?.takeIf { it.keyPrefixHex == prefix }

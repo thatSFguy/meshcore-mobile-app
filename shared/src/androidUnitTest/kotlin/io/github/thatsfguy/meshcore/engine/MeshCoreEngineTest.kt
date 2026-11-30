@@ -1994,6 +1994,168 @@ class MeshCoreEngineTest {
         return engine
     }
 
+    // ------------------------------------------------------------------
+    // [Air] / [Login] / [Recovery] diagnostics
+    // ------------------------------------------------------------------
+
+    private suspend fun TestScope.loggingEngine(radio: FakeRadio): Pair<MeshCoreEngine, List<String>> {
+        val lines = java.util.Collections.synchronizedList(ArrayList<String>())
+        val engine = MeshCoreEngine(backgroundScope, crypto, { now }, log = { lines += it })
+        engine.attach(radio)
+        radio.connect()
+        engine.awaitReady()
+        return engine to lines
+    }
+
+    /** Accepts every over-the-air request and never answers one. */
+    private fun silentNodeResponder(radio: FakeRadio): (ByteArray) -> List<ByteArray> {
+        val base = standardResponder(radio)
+        return { frame ->
+            when (frame[0].toInt() and 0xFF) {
+                Codes.CMD_SEND_BINARY_REQ, Codes.CMD_SEND_STATUS_REQ ->
+                    listOf(binarySentFrame(0x0BADF00DL))
+                Codes.CMD_SEND_LOGIN -> listOf(loginSentFrame())
+                else -> base(frame)
+            }
+        }
+    }
+
+    @Test
+    fun overlappingRequestsAreLoggedAsCancellingEachOther() = runTest {
+        // The shape reported from the Status screen: status fetched on
+        // entry, neighbours asked for while it is still out. The radio
+        // clears its one pending slot for the second, so the log must say
+        // the first one's answer is now lost — by number and by name.
+        val radio = FakeRadio()
+        radio.responder = silentNodeResponder(radio)
+        val (engine, lines) = loggingEngine(radio)
+
+        val status = async { engine.repeaterStatus(peerKey) }
+        yield()
+        val neighbours = async { engine.requestNeighbours(peerKey) }
+        assertNull(status.await())
+        assertNull(neighbours.await())
+
+        val replaced = lines.filter { "replaces" in it }
+        assertEquals(1, replaced.size, lines.joinToString("\n"))
+        assertTrue(replaced[0].contains("neighbours"), replaced[0])
+        assertTrue(replaced[0].contains("status → ${peerKey.copyOf(4).toHex()}"), replaced[0])
+        assertEquals(2, lines.count { it.contains(AirRequests.NO_ANSWER) })
+    }
+
+    @Test
+    fun requestsMadeOneAtATimeAreNotReportedAsOverlapping() = runTest {
+        val radio = FakeRadio()
+        radio.responder = silentNodeResponder(radio)
+        val (engine, lines) = loggingEngine(radio)
+
+        engine.repeaterStatus(peerKey)
+        engine.requestNeighbours(peerKey)
+
+        assertTrue(lines.none { "replaces" in it }, lines.joinToString("\n"))
+        assertTrue(lines.any { it.contains("sent direct · radio estimate 3000 ms") })
+    }
+
+    @Test
+    fun loginLinesDescribeTheAttemptAndNeverCarryThePassword() = runTest {
+        val radio = FakeRadio()
+        radio.responder = loginResponder(radio, outPath = byteArrayOf(0x11, 0x22)) { attempt ->
+            if (attempt < 2) listOf(loginSentFrame()) else listOf(loginSentFrame(flood = true), loginSuccessPush())
+        }
+        val (engine, lines) = loggingEngine(radio)
+
+        assertTrue(engine.sendLoginWithRetry(peerKey, "hunter2").accepted)
+
+        assertTrue(lines.none { "hunter2" in it }, "the password reached the log")
+        val node = peerKey.copyOf(4).toHex()
+        assertEquals(
+            listOf(
+                "[Login] $node attempt 1/3 · over the stored path",
+                "[Login] $node attempt 2/3 · over the stored path",
+                "[Login] $node attempt 3/3 · path reset first, so it floods",
+            ),
+            lines.filter { it.startsWith("[Login]") },
+        )
+        assertTrue(lines.any { it.contains("login (password) → $node") })
+        assertTrue(lines.any { it.contains("sent as a flood") })
+        assertTrue(lines.any { it.contains("accepted as admin") })
+    }
+
+    @Test
+    fun theRecoveryLadderLogsEveryRungItClimbs() = runTest {
+        val radio = FakeRadio()
+        radio.responder =
+            flakyBinaryResponder(radio, failFirst = 99, body = aclEntry(3), answerLogin = false)
+        val (engine, lines) = loggingEngine(radio)
+
+        assertNull(engine.withPathRecovery(peerKey, "hunter2") { engine.requestAccessList(peerKey) })
+
+        val node = peerKey.copyOf(4).toHex()
+        assertEquals(
+            listOf(
+                "[Recovery] $node request unanswered at Initial",
+                "[Recovery] $node → PathReset",
+                "[Recovery] $node PathReset got no answer",
+                "[Recovery] $node → Reauthenticated",
+                "[Recovery] $node Reauthenticated got no answer",
+                "[Recovery] $node exhausted",
+            ),
+            lines.filter { it.startsWith("[Recovery]") },
+        )
+        assertTrue(lines.any { it.contains("login (blank password)") })
+        assertTrue(lines.none { "hunter2" in it })
+    }
+
+    @Test
+    fun aLadderThatWorksSaysWhichRungFixedIt() = runTest {
+        // Positive control for the ladder lines: the probe answers and
+        // the second ask succeeds.
+        val radio = FakeRadio()
+        radio.responder = flakyBinaryResponder(radio, failFirst = 1, body = aclEntry(3))
+        val (engine, lines) = loggingEngine(radio)
+
+        assertEquals(1, engine.withPathRecovery(peerKey, "hunter2") { engine.requestAccessList(peerKey) }?.size)
+
+        val node = peerKey.copyOf(4).toHex()
+        assertEquals(
+            listOf(
+                "[Recovery] $node request unanswered at Initial",
+                "[Recovery] $node → PathReset",
+                "[Recovery] $node PathReset answered; asking again",
+                "[Recovery] $node answered after PathReset",
+            ),
+            lines.filter { it.startsWith("[Recovery]") },
+        )
+    }
+
+    @Test
+    fun withoutASavedPasswordTheLadderSaysWhyItStoppedEarly() = runTest {
+        val radio = FakeRadio()
+        radio.responder =
+            flakyBinaryResponder(radio, failFirst = 99, body = aclEntry(3), answerLogin = false)
+        val (engine, lines) = loggingEngine(radio)
+
+        assertNull(engine.withPathRecovery(peerKey, password = null) { engine.requestAccessList(peerKey) })
+        assertTrue(
+            lines.any { it == "[Recovery] ${peerKey.copyOf(4).toHex()} exhausted (no saved password, so no re-login)" },
+            lines.joinToString("\n"),
+        )
+    }
+
+    @Test
+    fun theClockSkewIsLoggedEvenWhenItIsLeftAlone() = runTest {
+        // A repeater's replay guard is shared between CLI text (phone
+        // clock) and requests (radio clock), so a small uncorrected skew
+        // is exactly the number to have in a log of silent requests.
+        val radio = FakeRadio()
+        radio.responder = standardResponder(radio)
+        val (_, lines) = loggingEngine(radio)
+        assertTrue(
+            lines.any { it == "Radio clock skew 0s (phone minus radio) — within ±30 s, left alone" },
+            lines.joinToString("\n"),
+        )
+    }
+
     @Test
     fun anAdminRequestThatAnswersNeverTouchesTheRoute() = runTest {
         // The control. Recovery that fires on a healthy request would
