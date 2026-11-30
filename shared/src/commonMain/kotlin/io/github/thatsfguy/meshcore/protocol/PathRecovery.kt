@@ -75,13 +75,21 @@ object PathRecovery {
         Exhausted,
     }
 
-    /** The next stage after the request at [from] went unanswered. */
-    fun escalate(from: Stage): Stage = when (from) {
-        Stage.Initial -> Stage.Flooded
+    /**
+     * The next stage after the request at [from] went unanswered.
+     *
+     * [sentAsFlood] is how the radio reported sending it. A request that
+     * already went out as a flood — no stored route, for instance right
+     * after a ladder that gave up — has had the only repair there is;
+     * repeating it is the same flood twice, which a captured log showed
+     * costing twenty seconds to learn nothing.
+     */
+    fun escalate(from: Stage, sentAsFlood: Boolean = false): Stage = when (from) {
+        Stage.Initial -> if (sentAsFlood) Stage.Exhausted else Stage.Flooded
         Stage.Flooded, Stage.Exhausted -> Stage.Exhausted
     }
 
-    /** How many times the request itself is sent, worst case. */
+    /** How many times the request itself is sent, worst case (sent direct first). */
     const val REQUEST_ATTEMPTS: Int = 2
 
     /**

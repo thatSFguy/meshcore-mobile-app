@@ -642,34 +642,6 @@ class MeshCoreEngineTest {
      * failure and the same remedy.
      */
     @Test
-    fun theLastLoginAttemptResetsAStalePath() = runTest {
-        val radio = FakeRadio()
-        radio.responder = loginResponder(radio, outPath = byteArrayOf(0x11, 0x22)) {
-            listOf(loginSentFrame())
-        }
-        val engine = MeshCoreEngine(backgroundScope, crypto, { now })
-        engine.attach(radio)
-        radio.connect()
-        engine.awaitReady()
-
-        engine.sendLoginWithRetry(peerKey, "secret")
-        assertEquals(1, radio.countOf(Codes.CMD_RESET_PATH))
-
-        // …and only before the FINAL attempt, not the first two.
-        val order = radio.sentFrames.map { it[0].toInt() and 0xFF }
-            .filter { it == Codes.CMD_SEND_LOGIN || it == Codes.CMD_RESET_PATH }
-        assertEquals(
-            listOf(
-                Codes.CMD_SEND_LOGIN,
-                Codes.CMD_SEND_LOGIN,
-                Codes.CMD_RESET_PATH,
-                Codes.CMD_SEND_LOGIN,
-            ),
-            order,
-        )
-    }
-
-    @Test
     fun aContactWithNoPathIsNeverReset() = runTest {
         // Already flooding — there is nothing to clear, and spending a
         // round trip to reach the state we are in is not a fallback.
@@ -1925,10 +1897,10 @@ class MeshCoreEngineTest {
     // Path recovery — what "sign out and sign back in" was really doing
     // ------------------------------------------------------------------
 
-    private fun binarySentFrame(tag: Long, estTimeoutMs: Long = 3_000L): ByteArray =
+    private fun binarySentFrame(tag: Long, estTimeoutMs: Long = 3_000L, flood: Boolean = false): ByteArray =
         BufferWriter().apply {
             writeByte(Codes.RESP_CODE_SENT)
-            writeByte(0)
+            writeByte(if (flood) 1 else 0)
             writeUInt32LE(tag)
             writeUInt32LE(estTimeoutMs)
         }.toBytes()
@@ -2072,8 +2044,8 @@ class MeshCoreEngineTest {
         assertEquals(
             listOf(
                 "[Login] $node attempt 1/3 · over the stored path",
-                "[Login] $node attempt 2/3 · over the stored path",
-                "[Login] $node attempt 3/3 · path reset first, so it floods",
+                "[Login] $node attempt 2/3 · path reset first, so it floods",
+                "[Login] $node attempt 3/3 · no stored path, so it floods",
             ),
             lines.filter { it.startsWith("[Login]") },
         )
@@ -2212,6 +2184,49 @@ class MeshCoreEngineTest {
 
         assertEquals(0, radio.countOf(Codes.CMD_SEND_LOGIN), "no login, blank or otherwise")
         assertEquals(1, radio.countOf(Codes.CMD_RESET_PATH))
+    }
+
+    @Test
+    fun aRequestThatAlreadyWentAsAFloodIsNotRepeated() = runTest {
+        // How the radio SENT it decides, not what we expected: with no
+        // stored route the request floods, which is the repair already.
+        val radio = FakeRadio()
+        val base = standardResponder(radio)
+        radio.responder = { frame ->
+            when (frame[0].toInt() and 0xFF) {
+                Codes.CMD_SEND_BINARY_REQ -> listOf(binarySentFrame(0x0BADF00DL, flood = true))
+                else -> base(frame)
+            }
+        }
+        val (engine, lines) = loggingEngine(radio)
+        radio.sentFrames.clear()
+
+        assertNull(engine.withPathRecovery(peerKey) { engine.requestAccessList(peerKey) })
+
+        assertEquals(1, radio.countOf(Codes.CMD_SEND_BINARY_REQ), "one flood, not two")
+        assertEquals(0, radio.countOf(Codes.CMD_RESET_PATH))
+        assertTrue(
+            lines.contains("[Recovery] ${peerKey.copyOf(4).toHex()} exhausted (it was already sent as a flood)"),
+            lines.joinToString("\n"),
+        )
+    }
+
+    @Test
+    fun aSignInResetsAndFloodsOnItsSecondAttempt() = runTest {
+        val radio = FakeRadio()
+        radio.responder = loginResponder(radio, outPath = byteArrayOf(0x11, 0x22)) { listOf(loginSentFrame()) }
+        val engine = readyEngine(radio)
+        radio.sentFrames.clear()
+
+        engine.sendLoginWithRetry(peerKey, "hunter2")
+
+        val order = radio.sentFrames.map { it[0].toInt() and 0xFF }
+            .filter { it == Codes.CMD_SEND_LOGIN || it == Codes.CMD_RESET_PATH }
+        assertEquals(
+            listOf(Codes.CMD_SEND_LOGIN, Codes.CMD_RESET_PATH, Codes.CMD_SEND_LOGIN, Codes.CMD_SEND_LOGIN),
+            order,
+            "direct once, then reset, then flood (and flood again: there is no route to reset)",
+        )
     }
 
     @Test

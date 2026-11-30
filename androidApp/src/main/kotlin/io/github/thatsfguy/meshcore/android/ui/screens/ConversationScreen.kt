@@ -1,5 +1,7 @@
 package io.github.thatsfguy.meshcore.android.ui.screens
 
+import io.github.thatsfguy.meshcore.presentation.ConversationMenu
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -159,7 +161,7 @@ fun ConversationScreen(
         mutableStateOf(TextFieldValue(saved, TextRange(saved.length)))
     }
     var clearConfirm by remember { mutableStateOf(false) }
-    var showContact by remember { mutableStateOf(false) }
+    var openSheet by remember { mutableStateOf<ConversationMenu.Sheet?>(null) }
     var showChannelEditor by remember { mutableStateOf(false) }
     var showSendersSheet by remember { mutableStateOf(false) }
     var askDmOf by remember { mutableStateOf<String?>(null) }
@@ -218,19 +220,21 @@ fun ConversationScreen(
             MenuAction("Clear thread…", destructive = true) { clearConfirm = true },
         )
     } else {
-        listOfNotNull(
-            MenuAction("Mark unread") { vm.markUnread(kind, peerKey); nav.popBackStack() },
-            // A room's admin tools live inside the room: the hub, which
-            // is gated on this same session.
-            if (isRoom && roomSession.isAdmin) {
-                MenuAction("Manage room…") { nav.navigate("repeater/$peerKey") }
-            } else {
-                null
-            },
-            if (technical) MenuAction("Contact details…") { showContact = true } else null,
-            if (technical) MenuAction("Routing / paths…") { showContact = true } else null,
-            MenuAction("Clear thread…", destructive = true) { clearConfirm = true },
-        )
+        // A room's admin tools live inside the room: the hub, which is
+        // gated on this same session. Which item opens which sheet is
+        // ConversationMenu, where it is tested.
+        ConversationMenu.items(technical, roomAdmin = isRoom && roomSession.isAdmin).map { item ->
+            when (item) {
+                ConversationMenu.Item.MarkUnread ->
+                    MenuAction(item.label) { vm.markUnread(kind, peerKey); nav.popBackStack() }
+                ConversationMenu.Item.ManageRoom ->
+                    MenuAction(item.label) { nav.navigate("repeater/$peerKey") }
+                ConversationMenu.Item.ClearThread ->
+                    MenuAction(item.label, destructive = true) { clearConfirm = true }
+                ConversationMenu.Item.ContactDetails, ConversationMenu.Item.Routing ->
+                    MenuAction(item.label) { openSheet = ConversationMenu.sheetFor(item) }
+            }
+        }
     }
 
     Scaffold(
@@ -511,19 +515,24 @@ fun ConversationScreen(
         )
     }
 
-    if (showContact) {
-        contacts.firstOrNull { it.keyHex == peerKey }?.let { contact ->
-            ContactDetailSheet(
+    openSheet?.let { sheet ->
+        val contact = contacts.firstOrNull { it.keyHex == peerKey }
+        if (contact == null) {
+            openSheet = null
+        } else when (sheet) {
+            ConversationMenu.Sheet.Contact -> ContactDetailSheet(
                 vm = vm,
                 contact = contact,
-                onDismiss = { showContact = false },
-                onOpenChat = { showContact = false },
+                onDismiss = { openSheet = null },
+                onOpenChat = { openSheet = null },
                 onOpenAdmin = {
-                    showContact = false
+                    openSheet = null
                     nav.navigate("repeater/$peerKey")
                 },
             )
-        } ?: run { showContact = false }
+            ConversationMenu.Sheet.Routing ->
+                RoutingSheet(vm, contact, onDismiss = { openSheet = null })
+        }
     }
 
     if (showChannelEditor) {

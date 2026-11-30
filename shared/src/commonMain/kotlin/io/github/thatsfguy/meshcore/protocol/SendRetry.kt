@@ -80,11 +80,27 @@ object SendRetry {
         maxAttempts: Int = DEFAULT_MAX_ATTEMPTS,
         hasStoredPath: Boolean,
         floodFallbackEnabled: Boolean = true,
+        floodOnAttempt: Int = maxAttempts - 1,
     ): Route {
         if (!floodFallbackEnabled || !hasStoredPath) return Route.StoredPath
         if (maxAttempts <= 1) return Route.StoredPath
-        return if (attempt >= maxAttempts - 1) Route.ResetAndFlood else Route.StoredPath
+        return if (attempt >= floodOnAttempt.coerceAtLeast(1)) Route.ResetAndFlood else Route.StoredPath
     }
+
+    /**
+     * The attempt (0-based) on which a SIGN-IN resets the path and
+     * floods: the second, not the last.
+     *
+     * A message's retries run in the background; a sign-in's run in
+     * front of someone watching a dialog, and each now waits a full
+     * round-trip budget (20 s minimum). Flooding only on the third meant
+     * forty seconds over a dead route first — measured on a distant node
+     * 2026-11-30. One direct try still comes first, so a working route is
+     * used and the mesh is not flooded for a login that did not need it.
+     * After the reset there is no stored path, so the third attempt
+     * floods as well.
+     */
+    const val LOGIN_FLOOD_ATTEMPT: Int = 1
 
     /**
      * Whether a failed attempt should count against the stored path's

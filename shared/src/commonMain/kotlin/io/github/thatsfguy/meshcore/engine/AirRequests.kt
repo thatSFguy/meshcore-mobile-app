@@ -77,8 +77,21 @@ internal class AirRequests(
         return ticket
     }
 
+    /** How the radio last sent a request to a node, and which one. */
+    data class Sent(val ticketId: Int, val isFlood: Boolean)
+
+    private val lastSentByNode = MutableStateFlow<Map<String, Sent>>(emptyMap())
+
+    /** The most recent request to [nodeKey] the radio confirmed, if any. */
+    fun lastSent(nodeKey: ByteArray): Sent? = lastSentByNode.value[nodeLabel(nodeKey)]
+
     /** The radio confirmed transmission and said how. */
     fun sent(ticket: Ticket, isFlood: Boolean, estimateMs: Long, waitMs: Long) {
+        lastSentByNode.update { m ->
+            // Bounded: a label per node this session talked to; drop all
+            // rather than grow past a radio's worth of contacts.
+            (if (m.size >= 512) emptyMap() else m) + (ticket.node to Sent(ticket.id, isFlood))
+        }
         val how = if (isFlood) "as a flood" else "direct"
         log(
             "[Air] #${ticket.id} sent $how · radio estimate ${estimateMs} ms · " +

@@ -131,4 +131,34 @@ class SendRetryTest {
         }
         assertEquals(2, scored)
     }
+
+    @Test
+    fun aSignInFloodsOnItsSecondAttemptNotItsLast() {
+        // One direct try, then reset and flood: a person is watching the
+        // dialog, and each attempt waits at least 20 s.
+        val routes = (0 until 3).map {
+            SendRetry.routeFor(it, 3, hasStoredPath = true, floodOnAttempt = SendRetry.LOGIN_FLOOD_ATTEMPT)
+        }
+        assertEquals(SendRetry.Route.StoredPath, routes[0])
+        assertEquals(SendRetry.Route.ResetAndFlood, routes[1])
+    }
+
+    @Test
+    fun messagesStillFloodOnlyOnTheLastAttempt() {
+        // The FAQ default is untouched by the sign-in change.
+        assertEquals(
+            listOf(SendRetry.Route.StoredPath, SendRetry.Route.StoredPath, SendRetry.Route.ResetAndFlood),
+            (0 until 3).map { SendRetry.routeFor(it, 3, hasStoredPath = true) },
+        )
+    }
+
+    @Test
+    fun theFirstAttemptAlwaysUsesTheStoredPath() {
+        // A working route is tried before the mesh is flooded, whatever
+        // the caller asks for.
+        assertEquals(
+            SendRetry.Route.StoredPath,
+            SendRetry.routeFor(0, 3, hasStoredPath = true, floodOnAttempt = 0),
+        )
+    }
 }

@@ -1618,9 +1618,10 @@ class MeshCoreEngine(
                 maxAttempts = maxAttempts,
                 hasStoredPath = hasStoredPath,
                 floodFallbackEnabled = floodFallbackEnabled,
+                floodOnAttempt = SendRetry.LOGIN_FLOOD_ATTEMPT,
             )
             if (route == SendRetry.Route.ResetAndFlood) {
-                runCatching { resetPath(repeaterPubKey) }
+                resetPathOrFalse(repeaterPubKey)
             }
             log(
                 "[Login] ${AirRequests.nodeLabel(repeaterPubKey)} attempt ${attempt + 1}/$maxAttempts · " +
@@ -1658,6 +1659,7 @@ class MeshCoreEngine(
         val node = AirRequests.nodeLabel(repeaterPubKey)
         var stage = PathRecovery.Stage.Initial
         while (true) {
+            val before = air.lastSent(repeaterPubKey)
             request()?.let {
                 if (stage != PathRecovery.Stage.Initial) {
                     log("[Recovery] $node answered after $stage")
@@ -1665,9 +1667,17 @@ class MeshCoreEngine(
                 return it
             }
             log("[Recovery] $node request unanswered at $stage")
-            stage = PathRecovery.escalate(stage)
+            // How the radio actually sent it (RESP_CODE_SENT), not how we
+            // expected it to: a request that already flooded has had the
+            // repair, and repeating it is the same flood twice.
+            val sent = air.lastSent(repeaterPubKey)?.takeIf { it != before }
+            val alreadyFlooded = sent?.isFlood == true
+            stage = PathRecovery.escalate(stage, alreadyFlooded)
             if (stage == PathRecovery.Stage.Exhausted) {
-                log("[Recovery] $node exhausted")
+                log(
+                    "[Recovery] $node exhausted" +
+                        if (alreadyFlooded) " (it was already sent as a flood)" else "",
+                )
                 return null
             }
             log("[Recovery] $node → $stage: route cleared, asking again by flood")
@@ -1675,7 +1685,7 @@ class MeshCoreEngine(
             // A reset the radio refused (contact gone from its table)
             // leaves the request going out as before. Asking once more
             // is still the right last try, and the log says what went out.
-            if (!resetPath(repeaterPubKey)) {
+            if (!resetPathOrFalse(repeaterPubKey)) {
                 log("[Recovery] $node the radio did not confirm the route reset")
             }
         }
@@ -1938,6 +1948,19 @@ class MeshCoreEngine(
             return true
         }
         return false
+    }
+
+    /**
+     * [resetPath] for a retry loop: a failure (the link dropped) is
+     * false, so the loop carries on to its "no answer"; cancellation
+     * still ends it.
+     */
+    private suspend fun resetPathOrFalse(pubKey: ByteArray): Boolean = try {
+        resetPath(pubKey)
+    } catch (c: kotlinx.coroutines.CancellationException) {
+        throw c
+    } catch (_: Exception) {
+        false
     }
 
     /**

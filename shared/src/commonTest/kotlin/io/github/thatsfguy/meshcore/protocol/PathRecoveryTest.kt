@@ -23,6 +23,14 @@ class PathRecoveryTest {
     }
 
     @Test
+    fun aRequestThatAlreadyFloodedIsNotFloodedAgain() {
+        // Captured: right after a ladder gave up, the route was clear, so
+        // the next request flooded — and the ladder flooded it again.
+        assertEquals(Stage.Exhausted, PathRecovery.escalate(Stage.Initial, sentAsFlood = true))
+        assertEquals(Stage.Flooded, PathRecovery.escalate(Stage.Initial, sentAsFlood = false))
+    }
+
+    @Test
     fun escalationTerminatesAndExhaustedIsAbsorbing() {
         for (start in Stage.entries) {
             var stage = start
