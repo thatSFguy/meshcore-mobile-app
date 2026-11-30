@@ -61,8 +61,7 @@ class RepeaterAdmin(private val engine: MeshCoreEngine) {
     /**
      * Run [request] with Android's path-recovery gate: once if not signed
      * in or the route is pinned; otherwise reset the path and retry when
-     * silent. iOS keeps no password, so re-authentication never runs
-     * (PathRecovery.escalate skips it without one).
+     * silent, which floods the request (PathRecovery).
      */
     private suspend fun <T> recovered(
         key: ByteArray,
@@ -76,7 +75,7 @@ class RepeaterAdmin(private val engine: MeshCoreEngine) {
             return request().also { if (it == null) lastNote = PathRecovery.PINNED_MESSAGE }
         }
         var ran = false
-        val out = engine.withPathRecovery(key, null, { ran = true }) { request() }
+        val out = engine.withPathRecovery(key, { ran = true }) { request() }
         if (out == null && ran) lastNote = PathRecovery.EXHAUSTED_MESSAGE
         return out
     }

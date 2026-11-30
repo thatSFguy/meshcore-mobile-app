@@ -437,6 +437,7 @@ class MeshCoreEngine(
      * debounce every one would spawn a coroutine and a radio command.
      */
     private val lastContactRefresh = HashMap<String, Long>()
+    private val scheduledContactRefresh = HashSet<String>()
     private val refreshMutex = Mutex()
 
     val isReady: Boolean get() = _state.value == EngineState.Ready
@@ -666,6 +667,7 @@ class MeshCoreEngine(
                     log("Contact map at capacity ($cap) — dropping ${c.publicKeyHex.take(12)}")
                 } else {
                     // A single by-key read: the radio holds this one.
+                    noteRouteChange(_contacts.value[c.publicKeyHex], c)
                     _contacts.value = _contacts.value + (c.publicKeyHex to c)
                 }
             }
@@ -832,7 +834,12 @@ class MeshCoreEngine(
                 _meshEvents.tryEmit(MeshEvent.ContactDeletedByRadio(keyHex))
             }
             DeviceEvent.ContactsFull -> _contactsFull.value = true
-            is DeviceEvent.PathUpdated -> refreshContactDebounced(event.publicKey)
+            // A route change is read back within seconds, not on the
+            // advert's 30 s window: the request about to go out uses it.
+            // The push needs a MAC'd PATH from a known contact, so it is
+            // not the line-rate replay the advert window guards against.
+            is DeviceEvent.PathUpdated ->
+                refreshContactDebounced(event.publicKey, PATH_REFRESH_WINDOW_MS)
 
             is DeviceEvent.LogRxData -> handleRxLog(event)
 
@@ -921,30 +928,57 @@ class MeshCoreEngine(
     }
 
     /**
-     * Refresh a contact record at most once per [REFRESH_DEBOUNCE_MS].
+     * Refresh a contact record at most once per [windowMs], and never
+     * lose the last change: an event inside the window schedules one
+     * refresh for the moment the window closes, rather than being
+     * dropped.
+     *
+     * Dropping was the old behaviour, and it hid route changes. Two path
+     * updates 23 s apart (a flood login, then the recovery's flood) left
+     * the app holding the first route while the radio used the second —
+     * so the app described sends by a route the radio no longer had.
+     *
      * Launched (not awaited) because handleEvent runs on the RX
      * collector and a suspending send would deadlock against a held
      * command mutex whose waiter needs this collector to keep running.
      */
-    private fun refreshContactDebounced(pubKey: ByteArray) {
+    private fun refreshContactDebounced(pubKey: ByteArray, windowMs: Long = REFRESH_DEBOUNCE_MS) {
         val hex = pubKey.toHex()
         scope.launch {
-            val now = nowSeconds() * 1000
-            val proceed = refreshMutex.withLock {
-                val last = lastContactRefresh[hex] ?: 0L
-                if (now - last < REFRESH_DEBOUNCE_MS) {
-                    false
-                } else {
-                    lastContactRefresh[hex] = now
-                    // Bound the debounce map itself.
-                    if (lastContactRefresh.size > MAX_TRACKED_CONTACTS) {
-                        lastContactRefresh.clear()
-                    }
-                    true
+            val waitMs = refreshMutex.withLock {
+                if (hex in scheduledContactRefresh) return@launch   // one is already coming
+                val now = nowSeconds() * 1000
+                val last = lastContactRefresh[hex]
+                // Bound the debounce state itself.
+                if (lastContactRefresh.size > MAX_TRACKED_CONTACTS) lastContactRefresh.clear()
+                val wait = if (last == null) 0L else (last + windowMs - now).coerceIn(0L, windowMs)
+                scheduledContactRefresh += hex
+                wait
+            }
+            try {
+                if (waitMs > 0) delay(waitMs)
+            } finally {
+                refreshMutex.withLock {
+                    scheduledContactRefresh -= hex
+                    lastContactRefresh[hex] = nowSeconds() * 1000
                 }
             }
-            if (proceed) sendOnly(Frames.getContactByKey(pubKey))
+            sendOnly(Frames.getContactByKey(pubKey))
         }
+    }
+
+    /**
+     * Log a change to the route the radio holds for a contact — the
+     * evidence a "no answer" needs, since every request goes down it.
+     * Only for a record we already had: the first full read at connect
+     * would otherwise log every contact on the radio.
+     */
+    private fun noteRouteChange(old: Contact?, new: Contact) {
+        if (old == null) return
+        val before = AirRequests.route(old)
+        val after = AirRequests.route(new)
+        if (before == after) return
+        log("[Route] ${AirRequests.nodeLabel(new.publicKey)} $after (was $before)")
     }
 
     private fun emitChannelMessage(
@@ -1509,7 +1543,12 @@ class MeshCoreEngine(
                 return@coroutineScope LoginOutcome.NoAnswer
             }
 
-            val budget = sent.timeoutMs.coerceIn(MIN_LOGIN_WAIT_MS, MAX_LOGIN_WAIT_MS)
+            // The same round-trip budget as every other request. A login
+            // is a request with a reply, and a 5 s floor on a 4.7 s radio
+            // estimate gave up on answers that were on their way: both
+            // nodes in a captured log missed the first flood login and
+            // took the second about three seconds later.
+            val budget = BinaryRequestBudget.budget(sent.timeoutMs)
             air.sent(ticket, sent.isFlood, sent.timeoutMs, budget)
             val ev = withTimeoutOrNull(budget) { outcome.await() }
             outcome.cancel()
@@ -1598,58 +1637,24 @@ class MeshCoreEngine(
     }
 
     /**
-     * Clear the route to [repeaterPubKey] in both directions.
+     * Run [request], and if it goes unanswered, clear the stored route and
+     * run it once more — which floods it, and re-learns the route both
+     * ways. [PathRecovery] says why that and nothing else.
      *
-     * `CMD_RESET_PATH` clears it on our side, which forces the login
-     * that follows to go out as a flood; the flood is what makes the
-     * repeater clear ITS cached `out_path` for us
-     * (`simple_repeater/MyMesh.cpp`, `if (is_flood) client->out_path_len
-     * = OUT_PATH_UNKNOWN`). Doing only one half leaves the reply going
-     * down the same dead route.
+     * Null out means no answer. A request that fails for another reason —
+     * a node staying silent to a guest, say — looks the same at this
+     * layer and costs one flood to find out.
      *
-     * The login carries a **blank password on purpose**. For a sender
-     * already in the ACL the firmware never reaches the password
-     * comparison, so this re-establishes the route without putting the
-     * credential on the air. It answering also tells us something worth
-     * knowing: we are still in the node's ACL.
-     *
-     * Returns true when the node answered.
-     */
-    suspend fun resetPathAndProbe(repeaterPubKey: ByteArray): Boolean {
-        runCatching { resetPath(repeaterPubKey) }
-        return runCatching { sendLogin(repeaterPubKey, "").answered }.getOrDefault(false)
-    }
-
-    /**
-     * Run [request], and if it goes unanswered, repair the route and try
-     * again — the thing the user was doing by hand with Sign out /
-     * Sign in.
-     *
-     * The escalation order lives in [PathRecovery] and is tested there.
-     * What this adds is the reason the loop is shaped the way it is: a
-     * repair that itself goes unanswered escalates **without** re-sending
-     * the request. Re-sending after a failed repair would burn another
-     * full timeout to learn nothing — the route demonstrably was not
-     * fixed.
-     *
-     * [password] null or blank means the credential is not available
-     * (never saved, or the keystore is locked); the free probe still
-     * runs, and the loop simply ends one stage earlier.
-     *
-     * Null out means the same thing it meant before: no answer. A
-     * request that fails for any other reason — the node replying "not
-     * admin" by staying silent, for instance — is indistinguishable
-     * from a timeout at this layer, and gets the same treatment. That
-     * costs a wasted repair in a case that was never going to work; the
-     * alternative is not attempting recovery for the case that was.
+     * Cancellation is not an answer: it propagates, so a caller that
+     * stops waiting (the user leaving the screen) ends the ladder there,
+     * instead of each later step catching the cancellation, failing at
+     * once, and the ladder reporting the node unreachable.
      */
     suspend fun <T> withPathRecovery(
         repeaterPubKey: ByteArray,
-        password: String?,
         onStage: (PathRecovery.Stage) -> Unit = {},
         request: suspend () -> T?,
     ): T? {
-        val hasPassword = !password.isNullOrBlank()
         val node = AirRequests.nodeLabel(repeaterPubKey)
         var stage = PathRecovery.Stage.Initial
         while (true) {
@@ -1660,39 +1665,18 @@ class MeshCoreEngine(
                 return it
             }
             log("[Recovery] $node request unanswered at $stage")
-
-            // Escalate until a repair reports success. PathRecovery only
-            // ever moves forwards and Exhausted is absorbing, so this
-            // terminates whatever the radio does.
-            var repaired = false
-            while (!repaired) {
-                stage = PathRecovery.escalate(stage, hasPassword)
-                if (stage == PathRecovery.Stage.Exhausted) {
-                    log(
-                        "[Recovery] $node exhausted" +
-                            if (hasPassword) "" else " (no saved password, so no re-login)",
-                    )
-                    return null
-                }
-                log("[Recovery] $node → $stage")
-                onStage(stage)
-                repaired = when (stage) {
-                    PathRecovery.Stage.PathReset ->
-                        resetPathAndProbe(repeaterPubKey)
-                    PathRecovery.Stage.Reauthenticated ->
-                        runCatching {
-                            sendLoginWithRetry(repeaterPubKey, password!!).accepted
-                        }.getOrDefault(false)
-                    else -> false
-                }
-                // "Answered", not "repaired the route": a blank-password
-                // probe answering proves we are in the node's ACL and
-                // that a flood reached it — not that the request that
-                // failed will now succeed. The next line says whether it did.
-                log(
-                    "[Recovery] $node $stage " +
-                        if (repaired) "answered; asking again" else "got no answer",
-                )
+            stage = PathRecovery.escalate(stage)
+            if (stage == PathRecovery.Stage.Exhausted) {
+                log("[Recovery] $node exhausted")
+                return null
+            }
+            log("[Recovery] $node → $stage: route cleared, asking again by flood")
+            onStage(stage)
+            // A reset the radio refused (contact gone from its table)
+            // leaves the request going out as before. Asking once more
+            // is still the right last try, and the log says what went out.
+            if (!resetPath(repeaterPubKey)) {
+                log("[Recovery] $node the radio did not confirm the route reset")
             }
         }
     }
@@ -1956,8 +1940,27 @@ class MeshCoreEngine(
         return false
     }
 
-    suspend fun resetPath(pubKey: ByteArray): Boolean =
-        sendAndAwait(Frames.resetPath(pubKey)) { it is DeviceEvent.Ok } is DeviceEvent.Ok
+    /**
+     * Clear the radio's stored route to [pubKey], so the next send floods.
+     *
+     * The radio does exactly one thing — `out_path_len = OUT_PATH_UNKNOWN`
+     * (`companion_radio/MyMesh.cpp:1321`) — and pushes nothing back, so
+     * our copy of the contact is updated to match here. Without it the
+     * app went on describing the old route: a login logged as "over the
+     * stored path" went out as a flood.
+     */
+    suspend fun resetPath(pubKey: ByteArray): Boolean {
+        val ok = sendAndAwait(Frames.resetPath(pubKey)) { it is DeviceEvent.Ok } is DeviceEvent.Ok
+        if (ok) {
+            val hex = pubKey.toHex()
+            _contacts.value[hex]?.let { old ->
+                val cleared = old.copy(pathLen = PathCodec.PATH_LEN_FLOOD)
+                noteRouteChange(old, cleared)
+                _contacts.value = _contacts.value + (hex to cleared)
+            }
+        }
+        return ok
+    }
 
     /**
      * Toggle the favourite bit in a contact's flags (the radio owns the
@@ -3005,11 +3008,10 @@ class MeshCoreEngine(
         // Floor and ceiling on the radio's own login estimate. The floor
         // covers a suspiciously small estimate on a 0-hop link; the
         // ceiling stops one bad number hanging the sign-in dialog.
-        private const val MIN_LOGIN_WAIT_MS = 5_000L
-        private const val MAX_LOGIN_WAIT_MS = 45_000L
 
         /** Minimum gap between contact-record refreshes per node. */
         private const val REFRESH_DEBOUNCE_MS = 30_000L
+        private const val PATH_REFRESH_WINDOW_MS = 2_000L
 
         /** Hard ceiling on tracked contacts, independent of firmware. */
         private const val MAX_TRACKED_CONTACTS = 1024

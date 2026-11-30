@@ -9,103 +9,68 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * The escalation order when a signed-in repeater goes quiet.
- *
- * Two properties carry this suite, and neither is obvious from reading
- * the four-line `when`:
- *
- * The **free probe comes first**. `CMD_SEND_LOGIN` carries the password
- * in cleartext, and the firmware answers a blank-password login for a
- * client already in its ACL without ever comparing a password. So the
- * repair that costs nothing must be tried before the one that spends
- * the credential — an ordering that would be very easy to invert while
- * "simplifying" this, and impossible to notice afterwards, because both
- * orders work.
- *
- * And it **terminates**. The engine loops on escalate() until a repair
- * reports success or the stages run out; a cycle here is an app that
- * retries a dead repeater forever.
+ * The escalation when a signed-in repeater goes quiet: ask, then clear
+ * the route and ask again by flood. What carries the suite is that it
+ * terminates — the engine loops on escalate() — and that the count it
+ * promises is the count the walk actually takes.
  */
 class PathRecoveryTest {
 
     @Test
-    fun theFreeProbeAlwaysComesBeforeThePassword() {
-        // The property this class exists for.
-        val first = PathRecovery.escalate(Stage.Initial, hasPassword = true)
-        assertEquals(Stage.PathReset, first)
-        assertFalse(
-            PathRecovery.sendsPassword(first),
-            "the first repair must not put the password on the air",
-        )
-        assertTrue(PathRecovery.sendsPassword(PathRecovery.escalate(first, hasPassword = true)))
+    fun theOneRepairIsTheFlood() {
+        assertEquals(Stage.Flooded, PathRecovery.escalate(Stage.Initial))
+        assertEquals(Stage.Exhausted, PathRecovery.escalate(Stage.Flooded))
     }
 
     @Test
-    fun withoutAPasswordTheReauthStageIsSkippedNotAttempted() {
-        // Not "attempted and failed": a stage that cannot act would cost
-        // the user another 30-second timeout to reach the same answer.
-        assertEquals(
-            Stage.Exhausted,
-            PathRecovery.escalate(Stage.PathReset, hasPassword = false),
-        )
-        assertEquals(2, PathRecovery.requestAttempts(hasPassword = false))
-        assertEquals(3, PathRecovery.requestAttempts(hasPassword = true))
-    }
-
-    @Test
-    fun escalationTerminates() {
-        // Walk it to a fixed point from every start, both with and
-        // without a credential. A cycle is an app that never gives up.
-        for (hasPassword in listOf(true, false)) {
-            for (start in Stage.entries) {
-                var stage = start
-                var steps = 0
-                while (stage != Stage.Exhausted) {
-                    stage = PathRecovery.escalate(stage, hasPassword)
-                    steps++
-                    assertTrue(steps <= Stage.entries.size, "no fixed point from $start")
-                }
-                assertEquals(
-                    Stage.Exhausted,
-                    PathRecovery.escalate(Stage.Exhausted, hasPassword),
-                    "Exhausted must be absorbing",
-                )
+    fun escalationTerminatesAndExhaustedIsAbsorbing() {
+        for (start in Stage.entries) {
+            var stage = start
+            var steps = 0
+            while (stage != Stage.Exhausted) {
+                stage = PathRecovery.escalate(stage)
+                steps++
+                assertTrue(steps <= Stage.entries.size, "no fixed point from $start")
             }
         }
+        assertEquals(Stage.Exhausted, PathRecovery.escalate(Stage.Exhausted))
     }
 
     @Test
     fun escalationNeverGoesBackwards() {
-        // Ordinal order is the escalation order, and the engine relies
-        // on it: a stage that could repeat would re-send the password.
-        for (hasPassword in listOf(true, false)) {
-            for (from in Stage.entries) {
-                assertTrue(
-                    PathRecovery.escalate(from, hasPassword).ordinal > from.ordinal ||
-                        from == Stage.Exhausted,
-                    "$from went backwards or sideways",
-                )
-            }
+        for (from in Stage.entries) {
+            assertTrue(
+                PathRecovery.escalate(from).ordinal > from.ordinal || from == Stage.Exhausted,
+                "$from went backwards or sideways",
+            )
         }
     }
 
     @Test
-    fun onlyTheRepairsAreNarrated() {
-        // Initial is the ordinary request — narrating it would put
-        // "re-establishing the route" on screen before anything had
-        // gone wrong. Exhausted has its own message.
+    fun theAttemptCountIsTheWalk() {
+        // One request per stage before Exhausted. Derived from the walk,
+        // not restated, so the constant cannot drift from the ladder.
+        var stage = Stage.Initial
+        var requests = 0
+        while (stage != Stage.Exhausted) {
+            requests++
+            stage = PathRecovery.escalate(stage)
+        }
+        assertEquals(requests, PathRecovery.REQUEST_ATTEMPTS)
+        assertEquals(PathRecovery.REQUEST_ATTEMPTS, BinaryRequestBudget.RECOVERY_ATTEMPTS)
+    }
+
+    @Test
+    fun onlyTheRepairIsNarrated() {
         assertNull(PathRecovery.progressLabel(Stage.Initial))
         assertNull(PathRecovery.progressLabel(Stage.Exhausted))
-        assertNotNull(PathRecovery.progressLabel(Stage.PathReset))
-        assertNotNull(PathRecovery.progressLabel(Stage.Reauthenticated))
+        assertNotNull(PathRecovery.progressLabel(Stage.Flooded))
     }
 
     @Test
     fun theMessagesDoNotBlameTheSession() {
         // There is no session to expire — the ACL entry is permanent and
-        // survives reboot. Telling the user they were "logged out" would
-        // send them to re-enter a password that was never the problem,
-        // which is exactly the wild goose chase this feature removes.
+        // survives reboot.
         val all: List<String> = Stage.entries.mapNotNull { PathRecovery.progressLabel(it) } +
             listOf(PathRecovery.EXHAUSTED_MESSAGE)
         for (text in all) {
@@ -117,20 +82,23 @@ class PathRecoveryTest {
     }
 
     @Test
+    fun theRepairLabelSaysWhatIsActuallyDone() {
+        // Not "signing in again": nothing signs in any more.
+        val label = PathRecovery.progressLabel(Stage.Flooded)!!.lowercase()
+        assertTrue(label.contains("flood"), label)
+        assertFalse(label.contains("sign"), label)
+    }
+
+    @Test
     fun aPinnedRouteIsNotRecovered() {
-        // Not politeness — impossibility. The repeater drops its stale
-        // return path only for a FLOODED login, and a contact with a
-        // pinned path never floods, so the ladder cannot win. It can
-        // only overwrite the pin on the way past.
+        // The repair clears the stored route; for a pinned one that is
+        // overwriting the user's choice.
         assertFalse(PathRecovery.shouldAttempt(pinned = true))
         assertTrue(PathRecovery.shouldAttempt(pinned = false))
     }
 
     @Test
     fun thePinnedMessageNamesTheFix() {
-        // The failure the user can act on is the pin, so the message has
-        // to say so and say what to change. "No answer" alone sends them
-        // hunting the radio, which is where ninety seconds went before.
         val text = PathRecovery.PINNED_MESSAGE
         assertTrue(text.contains("pinned"), text)
         assertTrue(text.contains("Auto"), text)

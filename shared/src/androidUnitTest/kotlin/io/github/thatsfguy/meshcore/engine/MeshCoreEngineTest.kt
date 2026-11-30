@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -1998,7 +1999,7 @@ class MeshCoreEngineTest {
     // [Air] / [Login] / [Recovery] diagnostics
     // ------------------------------------------------------------------
 
-    private suspend fun TestScope.loggingEngine(radio: FakeRadio): Pair<MeshCoreEngine, List<String>> {
+    private suspend fun TestScope.loggingEngine(radio: FakeRadio): Pair<MeshCoreEngine, MutableList<String>> {
         val lines = java.util.Collections.synchronizedList(ArrayList<String>())
         val engine = MeshCoreEngine(backgroundScope, crypto, { now }, log = { lines += it })
         engine.attach(radio)
@@ -2088,57 +2089,37 @@ class MeshCoreEngineTest {
             flakyBinaryResponder(radio, failFirst = 99, body = aclEntry(3), answerLogin = false)
         val (engine, lines) = loggingEngine(radio)
 
-        assertNull(engine.withPathRecovery(peerKey, "hunter2") { engine.requestAccessList(peerKey) })
+        assertNull(engine.withPathRecovery(peerKey) { engine.requestAccessList(peerKey) })
 
         val node = peerKey.copyOf(4).toHex()
         assertEquals(
             listOf(
                 "[Recovery] $node request unanswered at Initial",
-                "[Recovery] $node → PathReset",
-                "[Recovery] $node PathReset got no answer",
-                "[Recovery] $node → Reauthenticated",
-                "[Recovery] $node Reauthenticated got no answer",
+                "[Recovery] $node → Flooded: route cleared, asking again by flood",
+                "[Recovery] $node request unanswered at Flooded",
                 "[Recovery] $node exhausted",
             ),
             lines.filter { it.startsWith("[Recovery]") },
         )
-        assertTrue(lines.any { it.contains("login (blank password)") })
-        assertTrue(lines.none { "hunter2" in it })
     }
 
     @Test
     fun aLadderThatWorksSaysWhichRungFixedIt() = runTest {
-        // Positive control for the ladder lines: the probe answers and
-        // the second ask succeeds.
+        // Positive control for the ladder lines: the flood answers.
         val radio = FakeRadio()
         radio.responder = flakyBinaryResponder(radio, failFirst = 1, body = aclEntry(3))
         val (engine, lines) = loggingEngine(radio)
 
-        assertEquals(1, engine.withPathRecovery(peerKey, "hunter2") { engine.requestAccessList(peerKey) }?.size)
+        assertEquals(1, engine.withPathRecovery(peerKey) { engine.requestAccessList(peerKey) }?.size)
 
         val node = peerKey.copyOf(4).toHex()
         assertEquals(
             listOf(
                 "[Recovery] $node request unanswered at Initial",
-                "[Recovery] $node → PathReset",
-                "[Recovery] $node PathReset answered; asking again",
-                "[Recovery] $node answered after PathReset",
+                "[Recovery] $node → Flooded: route cleared, asking again by flood",
+                "[Recovery] $node answered after Flooded",
             ),
             lines.filter { it.startsWith("[Recovery]") },
-        )
-    }
-
-    @Test
-    fun withoutASavedPasswordTheLadderSaysWhyItStoppedEarly() = runTest {
-        val radio = FakeRadio()
-        radio.responder =
-            flakyBinaryResponder(radio, failFirst = 99, body = aclEntry(3), answerLogin = false)
-        val (engine, lines) = loggingEngine(radio)
-
-        assertNull(engine.withPathRecovery(peerKey, password = null) { engine.requestAccessList(peerKey) })
-        assertTrue(
-            lines.any { it == "[Recovery] ${peerKey.copyOf(4).toHex()} exhausted (no saved password, so no re-login)" },
-            lines.joinToString("\n"),
         )
     }
 
@@ -2159,128 +2140,268 @@ class MeshCoreEngineTest {
     @Test
     fun anAdminRequestThatAnswersNeverTouchesTheRoute() = runTest {
         // The control. Recovery that fires on a healthy request would
-        // put a flood login on the air every time you opened a screen.
+        // flood the mesh every time you opened a screen.
         val radio = FakeRadio()
         radio.responder = flakyBinaryResponder(radio, failFirst = 0, body = aclEntry(3))
         val engine = readyEngine(radio)
 
-        val acl = engine.withPathRecovery(peerKey, "hunter2") {
-            engine.requestAccessList(peerKey)
-        }
+        val acl = engine.withPathRecovery(peerKey) { engine.requestAccessList(peerKey) }
 
         assertEquals(1, acl?.size)
         assertEquals(0, radio.countOf(Codes.CMD_RESET_PATH))
-        assertEquals(0, radio.countOf(Codes.CMD_SEND_LOGIN))
+        assertEquals(1, radio.countOf(Codes.CMD_SEND_BINARY_REQ))
+    }
+
+    /**
+     * A node only a flood can reach: it answers a request only once our
+     * stored route has been cleared, which is when the radio floods it
+     * (`BaseChatMesh::sendRequest`, `out_path_len == OUT_PATH_UNKNOWN`).
+     * Models the captured failure — the direct route dead, the node fine.
+     */
+    private fun floodOnlyResponder(radio: FakeRadio, body: ByteArray): (ByteArray) -> List<ByteArray> {
+        val base = standardResponder(radio)
+        val tag = 0x5150A11EL
+        var cleared = false
+        return { frame ->
+            when (frame[0].toInt() and 0xFF) {
+                Codes.CMD_RESET_PATH -> { cleared = true; listOf(byteArrayOf(Codes.RESP_CODE_OK.toByte())) }
+                Codes.CMD_SEND_BINARY_REQ ->
+                    if (cleared) listOf(binarySentFrame(tag), binaryResponseFrame(tag, body))
+                    else listOf(binarySentFrame(tag))
+                Codes.CMD_SEND_LOGIN -> listOf(loginSentFrame(), loginSuccessPush())
+                else -> base(frame)
+            }
+        }
     }
 
     @Test
-    fun anUnansweredRequestResetsTheRouteAndProbesWithABlankPassword() = runTest {
-        // The whole feature. The repeater caches the way back to us and
-        // answers down it; when that path dies the request still
-        // arrives and the reply goes nowhere. Clearing OUR path forces
-        // the login to flood, and a flooded login is what makes the
-        // repeater drop its own stale out_path.
+    fun anUnansweredRequestIsAskedAgainByFloodAfterTheRouteIsCleared() = runTest {
+        // The whole feature, against a node that a direct request cannot
+        // reach. The repair is the request itself, flooded: the route is
+        // cleared FIRST, then the same request goes out, and it answers.
         val radio = FakeRadio()
-        radio.responder = flakyBinaryResponder(radio, failFirst = 1, body = aclEntry(3))
+        radio.responder = floodOnlyResponder(radio, aclEntry(3))
         val engine = readyEngine(radio)
+        radio.sentFrames.clear()
 
-        val acl = engine.withPathRecovery(peerKey, "hunter2") {
-            engine.requestAccessList(peerKey)
-        }
+        val acl = engine.withPathRecovery(peerKey) { engine.requestAccessList(peerKey) }
 
-        assertEquals(1, acl?.size, "the retry after the repair must succeed")
-        assertEquals(1, radio.countOf(Codes.CMD_RESET_PATH))
-
-        val logins = radio.sentFrames.filter { (it[0].toInt() and 0xFF) == Codes.CMD_SEND_LOGIN }
-        assertEquals(1, logins.size)
+        assertEquals(1, acl?.size, "the flooded retry must be what answers")
+        val order = radio.sentFrames.map { it[0].toInt() and 0xFF }
+            .filter { it == Codes.CMD_SEND_BINARY_REQ || it == Codes.CMD_RESET_PATH }
         assertEquals(
-            "",
-            loginPasswordOf(logins[0]),
-            "the free probe must not put the password on the air",
+            listOf(Codes.CMD_SEND_BINARY_REQ, Codes.CMD_RESET_PATH, Codes.CMD_SEND_BINARY_REQ),
+            order,
+            "ask, clear the route, ask again",
         )
     }
 
     @Test
-    fun theStoredPasswordIsOnlySpentAfterTheFreeProbeGoesUnanswered() = runTest {
-        // Ordering is the security property: CMD_SEND_LOGIN carries the
-        // password in cleartext, so the repair that costs nothing has to
-        // be tried first. Here nothing ever answers, so recovery walks
-        // the whole ladder and we can read the order off the wire.
+    fun recoveryNeverSignsIn() = runTest {
+        // The old ladder's last two rungs were logins, the second with the
+        // saved password. A login sent direct cannot change a route, and
+        // the captured log showed one "working" while the request it was
+        // meant to repair failed again over the same route.
         val radio = FakeRadio()
         radio.responder =
-            flakyBinaryResponder(radio, failFirst = 99, body = aclEntry(3), answerLogin = false)
+            flakyBinaryResponder(radio, failFirst = 99, body = aclEntry(3), answerLogin = true)
         val engine = readyEngine(radio)
+        radio.sentFrames.clear()
 
-        val acl = engine.withPathRecovery(peerKey, "hunter2") {
-            engine.requestAccessList(peerKey)
-        }
-        assertNull(acl)
+        assertNull(engine.withPathRecovery(peerKey) { engine.requestAccessList(peerKey) })
 
-        val passwords = radio.sentFrames
-            .filter { (it[0].toInt() and 0xFF) == Codes.CMD_SEND_LOGIN }
-            .map { loginPasswordOf(it) }
-        assertTrue(passwords.isNotEmpty(), "expected at least the probe")
-        assertEquals("", passwords.first(), "the blank probe must come first")
-        assertTrue(
-            passwords.drop(1).all { it == "hunter2" },
-            "after the probe, only the real credential: $passwords",
-        )
-    }
-
-    @Test
-    fun recoveryWithNoStoredPasswordStopsAfterTheProbe() = runTest {
-        // Without a credential there is nothing to escalate to, and
-        // attempting it anyway would cost the user another full timeout
-        // to arrive at the same answer.
-        val radio = FakeRadio()
-        radio.responder =
-            flakyBinaryResponder(radio, failFirst = 99, body = aclEntry(3), answerLogin = false)
-        val engine = readyEngine(radio)
-
-        assertNull(
-            engine.withPathRecovery(peerKey, password = null) {
-                engine.requestAccessList(peerKey)
-            },
-        )
-        assertEquals(1, radio.countOf(Codes.CMD_SEND_LOGIN), "probe only")
+        assertEquals(0, radio.countOf(Codes.CMD_SEND_LOGIN), "no login, blank or otherwise")
         assertEquals(1, radio.countOf(Codes.CMD_RESET_PATH))
     }
 
     @Test
     fun recoveryGivesUpInsteadOfLoopingForever() = runTest {
-        // A repeater that is simply gone must not turn into an app that
-        // floods logins at it until the battery dies. PathRecovery only
-        // moves forwards, so the request is sent a bounded number of
-        // times: the first attempt plus one after each repair.
+        // A node that is simply gone must not turn into an app that
+        // floods it until the battery dies.
         val radio = FakeRadio()
         radio.responder =
             flakyBinaryResponder(radio, failFirst = 99, body = aclEntry(3), answerLogin = true)
         val engine = readyEngine(radio)
 
-        assertNull(
-            engine.withPathRecovery(peerKey, "hunter2") { engine.requestAccessList(peerKey) },
-        )
-        assertEquals(
-            PathRecovery.requestAttempts(hasPassword = true),
-            radio.countOf(Codes.CMD_SEND_BINARY_REQ),
+        assertNull(engine.withPathRecovery(peerKey) { engine.requestAccessList(peerKey) })
+        assertEquals(PathRecovery.REQUEST_ATTEMPTS, radio.countOf(Codes.CMD_SEND_BINARY_REQ))
+    }
+
+    @Test
+    fun leavingTheScreenEndsTheLadderInsteadOfFeedingIt() = runTest {
+        // Cancellation is not "no answer". Swallowed, it made every later
+        // rung fail at once and the ladder report the node unreachable —
+        // and a reset path for a request nobody was waiting for.
+        val radio = FakeRadio()
+        radio.responder = silentNodeResponder(radio)
+        val (engine, lines) = loggingEngine(radio)
+        radio.sentFrames.clear()
+
+        val job = launch { engine.withPathRecovery(peerKey) { engine.requestAccessList(peerKey) } }
+        advanceTimeBy(5_000)
+        assertEquals(1, radio.countOf(Codes.CMD_SEND_BINARY_REQ), "the first request is out")
+        job.cancelAndJoin()
+        advanceTimeBy(200_000)
+
+        assertEquals(1, radio.countOf(Codes.CMD_SEND_BINARY_REQ), "nothing more was asked")
+        assertEquals(0, radio.countOf(Codes.CMD_RESET_PATH), "the route was left alone")
+        // Not even "unanswered at Initial": a cancelled wait is not a
+        // silent node, and logging it as one misreads the next capture.
+        assertTrue(lines.none { it.startsWith("[Recovery]") }, lines.joinToString("\n"))
+        assertTrue(lines.any { it.contains(AirRequests.CANCELLED) }, lines.joinToString("\n"))
+    }
+
+    @Test
+    fun aCancelledSignInSendsNoFurtherAttempts() = runTest {
+        // What the dialog's Cancel relies on: stopping the coroutine stops
+        // the login, rather than the retry loop catching it and moving on
+        // to attempt 2 and 3.
+        val radio = FakeRadio()
+        radio.responder = silentNodeResponder(radio)
+        val engine = readyEngine(radio)
+        radio.sentFrames.clear()
+
+        val job = launch { engine.sendLoginWithRetry(peerKey, "hunter2") }
+        advanceTimeBy(2_000)
+        assertEquals(1, radio.countOf(Codes.CMD_SEND_LOGIN))
+        job.cancelAndJoin()
+        advanceTimeBy(200_000)
+        assertEquals(1, radio.countOf(Codes.CMD_SEND_LOGIN))
+    }
+
+    @Test
+    fun aLoginAnswerAfterTheRadiosEstimateIsStillTaken() = runTest {
+        // Captured: radio estimate 4740 ms, and the app waited 5000 ms —
+        // both nodes missed the first flood login and took the second
+        // about three seconds later. Logins now get the same round-trip
+        // budget as every other request (2 × estimate + 4 s, min 20 s).
+        val radio = FakeRadio()
+        radio.responder = loginResponder(radio) { listOf(loginSentFrame(estTimeoutMs = 4_740L, flood = true)) }
+        val engine = readyEngine(radio)
+        radio.sentFrames.clear()
+
+        val login = async { engine.sendLoginWithRetry(peerKey, "hunter2") }
+        advanceTimeBy(8_000)
+        radio.push(loginSuccessPush())
+
+        assertTrue(login.await().accepted, "an answer at 8 s was thrown away")
+        assertEquals(1, radio.countOf(Codes.CMD_SEND_LOGIN), "and no second attempt went out")
+    }
+
+    @Test
+    fun aRouteResetIsReflectedInOurCopyOfTheContact() = runTest {
+        // The radio pushes nothing back for CMD_RESET_PATH, so without
+        // this the app went on describing the old route — a login logged
+        // "over the stored path" went out as a flood.
+        val radio = FakeRadio()
+        radio.responder = loginResponder(radio, outPath = byteArrayOf(0x11, 0x22)) { listOf(loginSentFrame()) }
+        val (engine, lines) = loggingEngine(radio)
+        val hex = peerKey.toHex()
+        assertTrue(engine.contacts.value[hex]!!.storedPath.isNotEmpty(), "precondition: a stored route")
+
+        assertTrue(engine.resetPath(peerKey))
+
+        assertTrue(engine.contacts.value[hex]!!.pathInfo.isFlood)
+        assertTrue(
+            lines.contains(
+                "[Route] ${peerKey.copyOf(4).toHex()} no stored route, so requests flood " +
+                    "(was direct, 2 hops: 11 › 22)",
+            ),
+            lines.joinToString("\n"),
         )
     }
 
     @Test
-    fun aFailedRepairEscalatesWithoutResendingTheRequest() = runTest {
-        // If the probe itself goes unanswered the route was NOT fixed,
-        // so re-sending the request would spend a second 30-second
-        // timeout proving what we already know.
+    fun theLoginAfterAResetIsLoggedAsTheFloodItIs() = runTest {
+        // The exact line from the capture: attempt 3 reset the path, and
+        // the next sign-in's attempt 1 said "over the stored path".
         val radio = FakeRadio()
-        radio.responder =
-            flakyBinaryResponder(radio, failFirst = 99, body = aclEntry(3), answerLogin = false)
-        val engine = readyEngine(radio)
+        radio.responder = loginResponder(radio, outPath = byteArrayOf(0x11, 0x22)) { listOf(loginSentFrame()) }
+        val (engine, lines) = loggingEngine(radio)
 
-        engine.withPathRecovery(peerKey, "hunter2") { engine.requestAccessList(peerKey) }
+        engine.sendLoginWithRetry(peerKey, "hunter2")   // all three unanswered
+        lines.clear()
+        engine.sendLoginWithRetry(peerKey, "hunter2")
 
-        // Probe unanswered, re-auth unanswered: both repairs failed, so
-        // only the original request was ever sent.
-        assertEquals(1, radio.countOf(Codes.CMD_SEND_BINARY_REQ))
+        assertEquals(
+            "[Login] ${peerKey.copyOf(4).toHex()} attempt 1/3 · no stored path, so it floods",
+            lines.first { it.startsWith("[Login]") },
+        )
+    }
+
+    /** A radio whose route to the peer changes; by-key reads return the current one. */
+    private fun movingRouteResponder(radio: FakeRadio, route: () -> ByteArray): (ByteArray) -> List<ByteArray> {
+        val base = standardResponder(radio)
+        return { frame ->
+            when (frame[0].toInt() and 0xFF) {
+                Codes.CMD_GET_CONTACTS -> listOf(
+                    byteArrayOf(Codes.RESP_CODE_CONTACTS_START.toByte(), 1, 0, 0, 0),
+                    contactFrame(peerKey, "peer", route()),
+                    byteArrayOf(Codes.RESP_CODE_END_OF_CONTACTS.toByte()),
+                )
+                Codes.CMD_GET_CONTACT_BY_KEY -> listOf(contactFrame(peerKey, "peer", route()))
+                else -> base(frame)
+            }
+        }
+    }
+
+    private fun pathUpdatedPush(key: ByteArray): ByteArray =
+        byteArrayOf(Codes.PUSH_CODE_PATH_UPDATED.toByte()) + key
+
+    @Test
+    fun aRouteTheRadioLearnsIsLoggedHopByHop() = runTest {
+        var route = byteArrayOf(0x11, 0x22)
+        val radio = FakeRadio()
+        radio.responder = movingRouteResponder(radio) { route }
+        val (engine, lines) = loggingEngine(radio)
+        val node = peerKey.copyOf(4).toHex()
+
+        route = byteArrayOf(0x33)
+        radio.push(pathUpdatedPush(peerKey))
+        advanceTimeBy(10_000)
+
+        assertTrue(
+            lines.contains("[Route] $node direct, 1 hop: 33 (was direct, 2 hops: 11 › 22)"),
+            lines.joinToString("\n"),
+        )
+        assertContentEquals(byteArrayOf(0x33), engine.contacts.value[peerKey.toHex()]!!.storedPath)
+    }
+
+    @Test
+    fun aSecondRouteChangeSoonAfterTheFirstIsNotLost() = runTest {
+        // The old debounce DROPPED a refresh inside 30 s. Captured: two
+        // path updates 23 s apart, and the app kept the first route while
+        // the radio used the second. Now the second is read once its
+        // window closes.
+        var route = byteArrayOf(0x11, 0x22)
+        val radio = FakeRadio()
+        radio.responder = movingRouteResponder(radio) { route }
+        val (engine, _) = loggingEngine(radio)
+
+        route = byteArrayOf(0x33)
+        radio.push(pathUpdatedPush(peerKey))
+        advanceTimeBy(500)
+        route = byteArrayOf(0x44, 0x55)
+        radio.push(pathUpdatedPush(peerKey))
+        advanceTimeBy(10_000)
+
+        assertContentEquals(byteArrayOf(0x44, 0x55), engine.contacts.value[peerKey.toHex()]!!.storedPath)
+    }
+
+    @Test
+    fun aBurstOfRouteChangesIsReadOnceNotOncePerPush() = runTest {
+        // The bound the debounce exists for still holds: coalescing, not
+        // one radio command per push.
+        val radio = FakeRadio()
+        radio.responder = movingRouteResponder(radio) { byteArrayOf(0x11) }
+        readyEngine(radio)
+        radio.sentFrames.clear()
+
+        repeat(50) { radio.push(pathUpdatedPush(peerKey)) }
+        advanceTimeBy(10_000)
+
+        assertTrue(radio.countOf(Codes.CMD_GET_CONTACT_BY_KEY) <= 2, "${radio.countOf(Codes.CMD_GET_CONTACT_BY_KEY)} reads")
+        assertTrue(radio.countOf(Codes.CMD_GET_CONTACT_BY_KEY) >= 1)
     }
 
     @Test

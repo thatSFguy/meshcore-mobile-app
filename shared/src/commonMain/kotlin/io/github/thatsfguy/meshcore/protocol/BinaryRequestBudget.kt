@@ -47,17 +47,11 @@ object BinaryRequestBudget {
      *
      * There is deliberately no retry loop here. A signed-in node's
      * request is already wrapped in `MeshCoreEngine.withPathRecovery`,
-     * which tries, resets the route and tries again, re-authenticates
-     * and tries a third time — a smarter escalation than a blind
-     * resend, and one that stops as soon as a repair works.
-     *
-     * A second retry underneath it multiplies: three recovery attempts
-     * of two requests each is six trips to a node that is probably out
-     * of range, and at this budget that is minutes of waiting nobody
-     * asked for. The fix for "the fetch gives up too early" was the
-     * budget above, not more attempts.
+     * which asks, then clears the route and asks again by flood — and
+     * stops as soon as one answers. A second retry underneath it would
+     * multiply into minutes of waiting nobody asked for.
      */
-    const val RECOVERY_ATTEMPTS = 3
+    const val RECOVERY_ATTEMPTS = PathRecovery.REQUEST_ATTEMPTS
 
     /** What the radio told us when it put the request on the air. */
     data class InFlight(

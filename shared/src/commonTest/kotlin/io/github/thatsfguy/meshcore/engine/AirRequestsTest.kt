@@ -1,5 +1,6 @@
 package io.github.thatsfguy.meshcore.engine
 
+import io.github.thatsfguy.meshcore.model.Contact
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -102,5 +103,26 @@ class AirRequestsTest {
         assertEquals("0.0 s", AirRequests.seconds(-500))   // a clock step backwards
         assertEquals("4.1 s", AirRequests.seconds(4_199))
         assertEquals("90.0 s", AirRequests.seconds(90_000))
+    }
+
+    private fun contact(pathLen: Int, path: ByteArray) = Contact(
+        publicKey = node, type = 2, flags = 0, pathLen = pathLen, path = path + ByteArray(64 - path.size),
+        name = "n", timestamp = 0, latitude = null, longitude = null, lastModified = 0,
+    )
+
+    @Test
+    fun aRouteIsSplitAtTheMeshesOwnHashWidth() {
+        // 0x42 = 2 hops at 2-byte hashes, the author's mesh, with the real
+        // hops from the capture. Splitting by 1 byte would show four
+        // "hops" — the codebase's recurring defect.
+        val c = contact(0x42, byteArrayOf(0x7f, 0x3c, 0xb3.toByte(), 0x89.toByte()))
+        assertEquals("direct, 2 hops: 7f3c › b389", AirRequests.route(c))
+    }
+
+    @Test
+    fun routeEdgeCases() {
+        assertEquals("no stored route, so requests flood", AirRequests.route(contact(0xFF, ByteArray(0))))
+        assertEquals("direct, 0 hops (in range)", AirRequests.route(contact(0x40, ByteArray(0))))
+        assertEquals("direct, 1 hop: 0a", AirRequests.route(contact(0x01, byteArrayOf(0x0A))))
     }
 }

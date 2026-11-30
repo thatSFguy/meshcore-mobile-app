@@ -2127,7 +2127,8 @@ class MeshCoreViewModel(app: Application) : AndroidViewModel(app) {
      * [LoginOutcome].
      */
     fun repeaterLogin(keyHex: String, password: String, savePassword: Boolean) {
-        viewModelScope.launch {
+        loginJobs[keyHex]?.cancel()
+        loginJobs[keyHex] = viewModelScope.launch {
             val result = performLogin(keyHex, password, savePassword)
             // A guard that stopped this before it reached the radio has
             // already said why, in the dialog, next to the button that
@@ -2150,6 +2151,26 @@ class MeshCoreViewModel(app: Application) : AndroidViewModel(app) {
                 else -> "No answer from the node"
             }
         }
+    }
+
+    /**
+     * Sign-ins still running, per node, so one can be stopped.
+     *
+     * Three attempts at a distant node can take a minute, and the dialog
+     * used to lock its Cancel button for all of it. Stopping it is the
+     * right answer rather than letting it run on unseen: the radio holds
+     * one pending reply, so a login left running in the background would
+     * keep wiping the answer to whatever the user went to look at.
+     */
+    private val loginJobs = HashMap<String, kotlinx.coroutines.Job>()
+
+    /**
+     * Stop a sign-in in progress. Nothing is recorded — not a failure,
+     * not an error — because the user asked for nothing to happen.
+     */
+    fun cancelLogin(keyHex: String) {
+        loginJobs.remove(keyHex)?.cancel()
+        _loginInFlight.value = _loginInFlight.value - keyHex
     }
 
     /** What one login round trip settled. */
@@ -2196,13 +2217,16 @@ class MeshCoreViewModel(app: Application) : AndroidViewModel(app) {
         _loginInFlight.value = _loginInFlight.value + keyHex
         _loginError.value = _loginError.value - keyHex
         val outcome = try {
-            runCatching {
-                svc.engine.sendLoginWithRetry(
-                    key,
-                    password,
-                    floodFallbackEnabled = prefs.floodFallbackOnLastRetry,
-                )
-            }.getOrDefault(io.github.thatsfguy.meshcore.engine.LoginOutcome.NoAnswer)
+            svc.engine.sendLoginWithRetry(
+                key,
+                password,
+                floodFallbackEnabled = prefs.floodFallbackOnLastRetry,
+            )
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            // Cancelled: no error, no "No answer", no session.
+            throw c
+        } catch (_: Exception) {
+            io.github.thatsfguy.meshcore.engine.LoginOutcome.NoAnswer
         } finally {
             _loginInFlight.value = _loginInFlight.value - keyHex
         }
@@ -2308,15 +2332,14 @@ class MeshCoreViewModel(app: Application) : AndroidViewModel(app) {
      *
      * This is what "sign out and sign back in" was actually doing. The
      * repeater's ACL entry never expires — there is no session to lose —
-     * so the only thing a re-login fixed was the cached return path,
-     * and only when it happened to go out as a flood. [PathRecovery]
-     * does that deliberately, and does the free probe before it spends
-     * the password.
+     * so the only thing a re-login fixed was the route, and only when it
+     * happened to go out as a flood. [PathRecovery] floods the request
+     * itself instead, which gets the answer and the new route in one
+     * round trip, with no password on the air.
      *
-     * Recovery is gated on **being signed in**. For a node we were never
-     * signed into, a blank-password probe cannot be answered and the
-     * escalation would only spend the user's time confirming that the
-     * node is not talking to us.
+     * Recovery is gated on **being signed in**. A node we were never
+     * signed into does not answer our requests by any route, and the
+     * flood would only spend the user's time confirming it.
      *
      * [requireSession] false lifts that gate for a request that a node
      * answers on its client table alone, whatever this app thinks — see
@@ -2329,35 +2352,39 @@ class MeshCoreViewModel(app: Application) : AndroidViewModel(app) {
     ): T? {
         val svc = _service.value ?: return null
         val key = hexToBytesOrNull(keyHex) ?: return null
-        val attempt: suspend () -> T? = { runCatching { request() }.getOrNull() }
+        // Errors read as "no answer"; cancellation (the user left the
+        // screen) is not an error and must end the ladder, not feed it.
+        val attempt: suspend () -> T? = {
+            try {
+                request()
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                throw c
+            } catch (_: Exception) {
+                null
+            }
+        }
         if (requireSession &&
             (_adminSessions.value[keyHex] ?: AdminSession.None) == AdminSession.None
         ) {
             return attempt()
         }
         // A route the user pinned cannot be repaired from here: the
-        // repeater only drops its stale return path for a FLOODED login,
-        // and a contact with a pinned path never floods. Recovery would
-        // overwrite the pin, fail anyway, and bill the user ninety
-        // seconds and a cleartext password for the privilege — measured,
-        // on hardware, not assumed.
+        // repair is a flood, and flooding means clearing the pin — the
+        // one thing the user asked us not to touch.
         if (!PathRecovery.shouldAttempt(pinned = prefs.isRoutePinned(keyHex))) {
             return attempt().also {
                 if (it == null) transientMessage.value = PathRecovery.PINNED_MESSAGE
             }
         }
         var repairedAnything = false
-        val result = runCatching {
-            svc.engine.withPathRecovery(
-                repeaterPubKey = key,
-                password = savedLoginPassword(keyHex),
-                onStage = { stage ->
-                    repairedAnything = true
-                    PathRecovery.progressLabel(stage)?.let { transientMessage.value = it }
-                },
-                request = attempt,
-            )
-        }.getOrNull()
+        val result = svc.engine.withPathRecovery(
+            repeaterPubKey = key,
+            onStage = { stage ->
+                repairedAnything = true
+                PathRecovery.progressLabel(stage)?.let { transientMessage.value = it }
+            },
+            request = attempt,
+        )
         // Only claim the route was the problem if we actually tried to
         // fix it — otherwise this is an ordinary unanswered request and
         // the caller says so in its own words.
@@ -2388,11 +2415,9 @@ class MeshCoreViewModel(app: Application) : AndroidViewModel(app) {
      * answers with no sign-in, as it does for other clients.
      *
      * Silence from one of those runs [withPathRecovery] with the session
-     * gate lifted: path reset and a blank-password probe (free, and the
-     * flood is what makes the node drop a dead return path), then the
-     * saved password, asking again after each. The password goes on the
-     * air only when the cheaper repairs have failed. A chat node is
-     * asked once, since it has neither a client table nor a sign-in.
+     * gate lifted: the route is cleared and the request asked again by
+     * flood, which also re-learns the route. A chat node is asked once,
+     * since it has neither a client table nor a sign-in.
      */
     suspend fun fetchTelemetry(keyHex: String, contactType: Int): TelemetryFetch {
         val svc = _service.value ?: return TelemetryFetch.NotConnected

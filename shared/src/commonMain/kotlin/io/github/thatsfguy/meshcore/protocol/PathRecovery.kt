@@ -10,50 +10,52 @@ package io.github.thatsfguy.meshcore.protocol
  * nothing ever expires it: no TTL is compared against `last_activity`,
  * admin entries are exempt from the LRU eviction that trims the table
  * (`ClientACL.cpp:102` only considers `!clients[i].isAdmin()`), and
- * non-guest entries are written to flash so they outlive a reboot. The
- * keep-alive interval in the login reply is hardcoded to `0` on both
- * the repeater and the room server, commented "Legacy", and the
- * companion only starts a keep-alive connection when it is non-zero —
- * so that machinery never runs either.
+ * non-guest entries are written to flash so they outlive a reboot.
  *
- * So "the session went stale" is never the diagnosis. Signing out and
- * back in cannot fix authentication, because authentication was never
- * lost.
+ * So "the session went stale" is never the diagnosis, and signing in
+ * again is never the repair.
  *
- * ## What it does fix is the route
+ * ## What breaks is the route, in two halves
  *
- * The repeater caches the way back to you in `ClientInfo.out_path` and
- * answers with `sendDirect()` down it. When the mesh moves, your
- * requests still arrive — they flood in — and the replies go down a
- * path that no longer exists. From the app that is indistinguishable
- * from a node that has stopped listening.
+ * Each direction is learned once, from the first copy of a flood to
+ * arrive — the fastest copy, not the most reliable one:
  *
- * The repair is in the firmware's own login handler:
+ * - **Our way there.** The repeater answers a flooded packet with a
+ *   flooded PATH return carrying the path that packet took
+ *   (`simple_repeater/MyMesh.cpp:683-687`), and our radio stores it as
+ *   the contact's `out_path`.
+ * - **Its way back.** Our radio then sends the repeater ONE direct
+ *   packet describing the way back (`src/Mesh.cpp:174-177`) — no ACK,
+ *   no retry — and the repeater stores that (`MyMesh.cpp:776`).
  *
- * ```cpp
- * if (is_flood) {
- *     client->out_path_len = OUT_PATH_UNKNOWN;  // need to rediscover out_path
- * }
- * ```
+ * A request over a dead route arrives nowhere, or arrives and is
+ * answered down a dead route back. From the app those look the same.
  *
- * — a login that arrives as a **flood** clears the dead path, and the
- * reply re-learns it. A login sent down the same broken path fixes
- * nothing, which is why this escalates through [Stage.PathReset]:
- * clear our own stored path first (`CMD_RESET_PATH`) so the login has
- * no choice but to flood.
+ * ## The repair is the request itself, flooded
  *
- * ## The probe is free
+ * Clear our stored path (`CMD_RESET_PATH`, which sets `out_path_len =
+ * OUT_PATH_UNKNOWN`, `companion_radio/MyMesh.cpp:1321`) and send the
+ * same request again. With no path the radio floods it
+ * (`BaseChatMesh::sendRequest`, `BaseChatMesh.cpp:677` and `:704`), and
+ * a flooded request is answered by flood whatever route the repeater
+ * had cached (`MyMesh.cpp:683`) — so one round trip both gets the
+ * answer and re-learns both halves of the route.
  *
- * A login carrying a **blank password** is handled as "am I still in
- * your ACL?" — `handleLoginReq` looks the sender up and, finding them,
- * skips the password comparison entirely. So the first repair costs
- * nothing but airtime and never puts the credential back on the air.
- * Only when that goes unanswered — meaning we really have been
- * forgotten, or the node is gone — is [Stage.Reauthenticated] worth
- * spending the password on.
+ * ## Why the ladder no longer signs in
  *
- * That ordering is the whole point of this class, and it is the reason
- * the stages are a type rather than three booleans at the call site.
+ * Until 2026-11-29 the repair was a blank-password login by flood and
+ * then a full login with the saved password, asking again after each.
+ * A diagnostics log from a distant node showed what that bought: the
+ * probe answered, the request went back out DIRECT over the route the
+ * probe had just learned, and failed again; then the password login
+ * went direct over that same route — it cannot change a route — and
+ * "worked", and the request failed a third time. Eighty seconds, and
+ * the password on the air, to re-use one route three times.
+ *
+ * The case lost is a guest whose ACL entry was evicted (only non-admin
+ * entries are). That node answers nothing until you sign in, and the
+ * exhausted message sends you to the sign-in, where the password is
+ * typed on purpose rather than spent by a background retry.
  */
 object PathRecovery {
 
@@ -66,83 +68,56 @@ object PathRecovery {
         /** Nothing tried yet — the plain request. */
         Initial,
 
-        /** Cleared our stored path and probed with a blank-password login. */
-        PathReset,
-
-        /** Spent the stored password on a full login. */
-        Reauthenticated,
+        /** Cleared our stored path and asked again, which floods. */
+        Flooded,
 
         /** Out of repairs. */
         Exhausted,
     }
 
-    /**
-     * The next repair to try after the request at [from] went
-     * unanswered.
-     *
-     * [hasPassword] false skips [Stage.Reauthenticated] rather than
-     * attempting it and failing: without a credential there is nothing
-     * to send, and a stage that cannot act would only cost the user
-     * another timeout before saying the same thing.
-     */
-    fun escalate(from: Stage, hasPassword: Boolean): Stage = when (from) {
-        Stage.Initial -> Stage.PathReset
-        Stage.PathReset -> if (hasPassword) Stage.Reauthenticated else Stage.Exhausted
-        Stage.Reauthenticated -> Stage.Exhausted
-        Stage.Exhausted -> Stage.Exhausted
+    /** The next stage after the request at [from] went unanswered. */
+    fun escalate(from: Stage): Stage = when (from) {
+        Stage.Initial -> Stage.Flooded
+        Stage.Flooded, Stage.Exhausted -> Stage.Exhausted
     }
 
-    /**
-     * True when entering [stage] transmits the stored password.
-     *
-     * Exists so the ordering above can be asserted directly: the free
-     * probe must always come first.
-     */
-    fun sendsPassword(stage: Stage): Boolean = stage == Stage.Reauthenticated
-
-    /**
-     * How many times the request itself is sent, worst case — the first
-     * attempt plus one after each repair.
-     */
-    fun requestAttempts(hasPassword: Boolean): Int = if (hasPassword) 3 else 2
+    /** How many times the request itself is sent, worst case. */
+    const val REQUEST_ATTEMPTS: Int = 2
 
     /**
      * What to tell the user while a repair is running, or null for
      * stages that are not worth narrating.
      *
-     * Recovery takes tens of seconds and the screen would otherwise sit
-     * on a spinner that had already timed out once. Saying *what* is
-     * being retried is also the honest version: "re-establishing the
-     * route" is the actual diagnosis, where "signing in again" would
-     * be the wrong story to tell about a session that never lapsed.
+     * Says what is actually being done — finding a new route — rather
+     * than "signing in again", which would be the wrong story about a
+     * session that never lapsed.
      */
     fun progressLabel(stage: Stage): String? = when (stage) {
-        Stage.PathReset -> "No answer — re-establishing the route…"
-        Stage.Reauthenticated -> "Still nothing — signing in again…"
+        Stage.Flooded -> "No answer — asking again by flood to find a new route…"
         Stage.Initial, Stage.Exhausted -> null
     }
 
     /**
      * What to tell the user when every repair has been spent.
      *
-     * Names the two remaining explanations rather than blaming the
-     * login, because by this point the login has been demonstrated not
-     * to be the problem.
+     * Names the remaining explanations rather than blaming the login,
+     * and offers the one thing a re-route cannot do for a guest whose
+     * entry was evicted.
      */
     const val EXHAUSTED_MESSAGE: String =
-        "No answer after re-routing. The node is out of reach, or off."
+        "No answer, even by flood. The node is out of reach or off — " +
+            "or, if you are a guest there, it may have dropped you: sign in again."
 
     /**
      * Whether recovery is worth attempting at all.
      *
      * ## A pinned route makes the repair impossible, not merely rude
      *
-     * The repeater clears its stale return path only for a login that
-     * arrives as a **flood**, and `BaseChatMesh::sendLogin` floods only
-     * when the contact has no stored path. A pinned contact has one. So
-     * with a pin in place the login goes direct, the repeater never
-     * re-learns the way back, and the ladder cannot succeed — it can
-     * only overwrite the pin on the way past.
+     * The repair is a flooded request, and the radio floods only when
+     * the contact has no stored path. A pinned contact has one, and the
+     * repair works by clearing it — so with a pin in place the ladder
+     * can only overwrite the pin on the way past, which is the one thing
+     * the user asked it not to do.
      *
      * Driven on hardware 2026-08-09 and that is exactly what happened:
      * both repairs reported success, the pin was re-applied before each

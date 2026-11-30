@@ -93,8 +93,18 @@ fun RepeaterLoginDialog(
         if (!busy) vm.repeaterLogin(keyHex, password, savePassword)
     }
 
+    // Never a dead end. A sign-in to a distant node can run a minute,
+    // and this used to lock Cancel (and Back) for all of it. Leaving
+    // stops the sign-in rather than letting it run on unseen, because a
+    // login still waiting would wipe the radio's one pending reply for
+    // whatever the user went to look at instead.
+    fun leave() {
+        if (busy) vm.cancelLogin(keyHex)
+        onDismiss()
+    }
+
     AlertDialog(
-        onDismissRequest = { if (!busy) onDismiss() },
+        onDismissRequest = { leave() },
         title = { Text("Sign in to $nodeName") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
@@ -184,7 +194,7 @@ fun RepeaterLoginDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !busy) { Text("Cancel") }
+            TextButton(onClick = { leave() }) { Text("Cancel") }
         },
     )
 }

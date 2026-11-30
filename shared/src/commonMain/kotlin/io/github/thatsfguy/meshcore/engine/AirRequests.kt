@@ -1,5 +1,6 @@
 package io.github.thatsfguy.meshcore.engine
 
+import io.github.thatsfguy.meshcore.model.Contact
 import io.github.thatsfguy.meshcore.util.toHex
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.getAndUpdate
@@ -103,6 +104,21 @@ internal class AirRequests(
         const val CANCELLED = "cancelled (the caller stopped waiting)"
 
         fun nodeLabel(key: ByteArray): String = key.copyOf(minOf(4, key.size)).toHex()
+
+        /**
+         * The route the radio holds for [contact], hop by hop, at the
+         * width the record itself carries — never an assumed 1 byte
+         * (the hop-hash width is a property of the mesh; see CLAUDE.md).
+         */
+        fun route(contact: Contact): String {
+            val info = contact.pathInfo
+            if (info.isFlood) return "no stored route, so requests flood"
+            if (info.hops == 0) return "direct, 0 hops (in range)"
+            val hops = contact.storedPath.toList()
+                .chunked(info.hashWidth) { it.toByteArray().toHex() }
+            val noun = if (info.hops == 1) "hop" else "hops"
+            return "direct, ${info.hops} $noun: ${hops.joinToString(" › ")}"
+        }
 
         /** "4.1 s" — common code has no String.format. */
         fun seconds(ms: Long): String {
