@@ -72,6 +72,7 @@ import io.github.thatsfguy.meshcore.presentation.Inbox
 import io.github.thatsfguy.meshcore.presentation.roomAccessAction
 import io.github.thatsfguy.meshcore.presentation.roomAccessNotice
 import io.github.thatsfguy.meshcore.presentation.Mentions
+import io.github.thatsfguy.meshcore.presentation.MessageDetail
 import io.github.thatsfguy.meshcore.android.storage.MessageEntity
 import io.github.thatsfguy.meshcore.android.ui.MeshCoreViewModel
 import io.github.thatsfguy.meshcore.android.storage.MessageRepository
@@ -1195,6 +1196,10 @@ private fun MessageInfoSheet(
     onDismiss: () -> Unit,
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss) {
+        // Every value on the sheet can be selected and copied (issue #11):
+        // a route, an ack hash or a reaction id is something people paste
+        // into a chat to work a problem out together.
+        androidx.compose.foundation.text.selection.SelectionContainer {
         // Scrollable since the route map arrived: the sheet gained
         // ~250dp of map and legend, and a Column that overflows a sheet
         // simply loses whatever is past the bottom — here the hop list,
@@ -1274,6 +1279,7 @@ private fun MessageInfoSheet(
             ), mono = true)
             InfoRow("Length", m.text.encodeToByteArray().size.toString() + " bytes")
         }
+        }
     }
 }
 
@@ -1295,37 +1301,55 @@ private fun ArrivalRoute(
 ) {
     val width = m.arrivalHashWidth?.takeIf { it in 1..4 }
     val path = m.arrivalPathHex?.takeIf { it.isNotEmpty() && width != null }
-    Spacer(Modifier.height(8.dp))
-    Text("Arrived via", style = MaterialTheme.typography.titleSmall)
-    if (path == null || width == null) {
-        Text(
-            HeardVia.summary(m.hops, null, 1),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        return
-    }
-    val bytes = io.github.thatsfguy.meshcore.util.hexToBytesOrNull(path) ?: return
-    val hops = PathCodec.resolveHops(bytes, width, contactNames, metresAway)
-    Text(
-        HeardVia.summary(m.hops, path, width),
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
-    Spacer(Modifier.height(4.dp))
-    // The sender first, then each repeater in the order it carried the
-    // message, then us. Reading it top-to-bottom IS the journey.
-    RouteStep("↑", "sender", dim = true)
-    hops.forEachIndexed { i, hop ->
+    val bytes = path?.let { io.github.thatsfguy.meshcore.util.hexToBytesOrNull(it) }
+    val route = if (path == null || width == null || bytes == null) {
+        MessageDetail.Route("Arrived via", HeardVia.summary(m.hops, null, 1), emptyList())
+    } else {
         // An ambiguous hop names every node it could be, nearest
         // first, and never picks one. A 2-byte hop is 16 bits: nodes
         // share one honestly and a collision is cheap to manufacture, so
         // naming a winner would be a guess presented as a fact (PARITY
         // §12) — but naming the whole set is just the truth, and it is
         // what the reader came to the sheet for.
-        RouteStep("${i + 1}.", hop.label)
+        val hops = PathCodec.resolveHops(bytes, width, contactNames, metresAway)
+        MessageDetail.Route(
+            "Arrived via",
+            HeardVia.summary(m.hops, path, width),
+            MessageDetail.arrivalSteps(hops.map { it.label }),
+        )
     }
-    RouteStep("↓", "this radio", dim = true)
+    RouteSection(route)
+}
+
+/**
+ * A route's heading with a Copy button, its sentence, then its steps —
+ * the sender first and this radio last for an arrival, so reading it
+ * top-to-bottom IS the journey. Copy puts exactly what is shown on the
+ * clipboard ([MessageDetail.Route.copyText]).
+ */
+@Composable
+private fun RouteSection(route: MessageDetail.Route) {
+    val clipboard = LocalClipboardManager.current
+    var copied by remember(route) { mutableStateOf(false) }
+    Spacer(Modifier.height(8.dp))
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(route.title, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+        TextButton(onClick = {
+            clipboard.setText(AnnotatedString(route.copyText()))
+            copied = true
+        }) { Text(if (copied) "Copied" else "Copy") }
+    }
+    Text(
+        route.summary,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    if (route.steps.isEmpty()) return
+    Spacer(Modifier.height(4.dp))
+    for (step in route.steps) {
+        val marker = step.substringBefore(' ')
+        RouteStep(marker, step.substringAfter(' '), dim = step.startsWith("↑") || step.startsWith("↓"))
+    }
 }
 
 /**
@@ -1343,17 +1367,8 @@ private fun ArrivalRoute(
 @Composable
 private fun RepeatedBy(m: MessageEntity, contactNames: Map<String, String>) {
     val relays = MessageRepeats.relays(m.repeatHopsHex, m.repeatHashWidth)
-    Spacer(Modifier.height(8.dp))
-    Text("Repeated by", style = MaterialTheme.typography.titleSmall)
-    Text(
-        MessageRepeats.summary(m.repeatHopsHex, m.repeatHashWidth),
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
-    if (relays.isEmpty()) return
-    Spacer(Modifier.height(4.dp))
-    val width = m.repeatHashWidth ?: return
-    for ((i, hash) in relays.withIndex()) {
+    val width = m.repeatHashWidth
+    val steps = if (width == null) emptyList() else relays.mapIndexed { i, hash ->
         // Named through the shared resolver, so an ambiguous hash stays
         // "(N matches)" here exactly as it does everywhere else. A
         // 2-byte hop is 16 bits; naming a winner would be a guess
@@ -1362,8 +1377,11 @@ private fun RepeatedBy(m: MessageEntity, contactNames: Map<String, String>) {
         val label = bytes
             ?.let { PathCodec.resolveHops(it, width, contactNames).singleOrNull()?.label }
             ?: hash
-        RouteStep("${i + 1}.", label)
+        "${i + 1}. $label"
     }
+    RouteSection(
+        MessageDetail.Route("Repeated by", MessageRepeats.summary(m.repeatHopsHex, m.repeatHashWidth), steps),
+    )
 }
 
 @Composable

@@ -547,6 +547,7 @@ private struct MessageInfoSheet: View {
     @EnvironmentObject var store: MeshCoreStore
     @Environment(\.dismiss) private var dismiss
     let message: UiMessage
+    @State private var routeCopied = false
 
     var body: some View {
         let m = message.source
@@ -581,15 +582,29 @@ private struct MessageInfoSheet: View {
                     PathSketchMap(title: "Route on map", sketch: sketch)
                 }
                 technicalSection(m)
-                Section(route.title) {
+                Section {
                     Text(route.summary).font(.callout)
                     ForEach(route.steps, id: \.self) { step in
                         Text(step)
                             .font(.system(.callout, design: .monospaced))
                             .foregroundStyle(step.hasPrefix("↑") || step.hasPrefix("↓") ? .secondary : .primary)
                     }
+                } header: {
+                    // Copy is the whole route as shown (issue #11): people
+                    // paste it into a chat to work a path out together.
+                    HStack {
+                        Text(route.title)
+                        Spacer()
+                        Button(routeCopied ? "Copied" : "Copy") {
+                            UIPasteboard.general.string = route.copyText()
+                            routeCopied = true
+                        }
+                        .textCase(nil)
+                    }
                 }
             }
+            // Every value can be long-pressed and copied as well.
+            .textSelection(.enabled)
             .navigationTitle("Message info")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

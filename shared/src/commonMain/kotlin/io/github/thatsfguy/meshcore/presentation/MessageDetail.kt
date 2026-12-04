@@ -73,7 +73,26 @@ object MessageDetail {
     }
 
     /** A titled explanation and the steps beneath it. */
-    data class Route(val title: String, val summary: String, val steps: List<String>)
+    data class Route(val title: String, val summary: String, val steps: List<String>) {
+        /**
+         * The route as plain text for the clipboard — what the sheet shows,
+         * one line each (issue #11: people paste "Arrived via" into a chat
+         * to work out a path together). The title is left off when the
+         * summary already opens with it, so "Arrived via" isn't said twice.
+         */
+        fun copyText(): String = buildList {
+            if (!summary.startsWith(title)) add(title)
+            add(summary)
+            addAll(steps)
+        }.joinToString("\n")
+    }
+
+    /** Builds the "Arrived via" steps: sender, each hop in travel order, this radio. */
+    fun arrivalSteps(hopLabels: List<String>): List<String> = buildList {
+        add("↑ sender")
+        hopLabels.forEachIndexed { i, label -> add("${i + 1}. $label") }
+        add("↓ this radio")
+    }
 
     /**
      * "Arrived via": the sender, each repeater in travel order (named
@@ -95,11 +114,7 @@ object MessageDetail {
         }
         val names = contacts.associate { it.publicKeyHex.lowercase() to it.name.ifBlank { it.publicKeyHex.take(12) } }
         val hops = PathCodec.resolveHops(bytes, width, names, metresAwayFrom(selfLatitude, selfLongitude, contacts))
-        val steps = buildList {
-            add("↑ sender")
-            hops.forEachIndexed { i, h -> add("${i + 1}. ${h.label}") }
-            add("↓ this radio")
-        }
+        val steps = arrivalSteps(hops.map { it.label })
         return Route("Arrived via", HeardVia.summary(m.hops, path, width), steps)
     }
 

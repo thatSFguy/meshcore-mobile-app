@@ -59,6 +59,43 @@ class MessageDetailTest {
     }
 
     @Test
+    fun copiedRouteIsExactlyWhatTheSheetShows() {
+        // Issue #11. Positive control on the real b389c985 route: the
+        // clipboard carries the sentence and every step, in travel order,
+        // and does not say "Arrived via" twice.
+        val contacts = listOf(
+            repeater("b389" + "00".repeat(30), "Ridge"),
+            repeater("c985" + "11".repeat(30), "13 Mile"),
+        )
+        val r = MessageDetail.arrival(msg(hops = 2, path = "b389c985", width = 2), contacts, null, null)
+        val lines = r.copyText().lines()
+        assertEquals(listOf(r.summary) + r.steps, lines)
+        assertEquals(1, Regex("Arrived via").findAll(r.copyText()).count())
+        assertEquals("↑ sender", lines[1])
+        assertTrue("Ridge" in lines[2] && "13 Mile" in lines[3], lines.toString())
+        assertEquals("↓ this radio", lines.last())
+    }
+
+    @Test
+    fun copiedRouteWithoutStepsStillNamesWhatItIs() {
+        // An unknown route is still worth pasting — but its sentence does
+        // not start with the title, so the title is kept as the first line.
+        val r = MessageDetail.arrival(msg(hops = -1), emptyList(), null, null)
+        assertEquals(listOf("Arrived via", r.summary), r.copyText().lines())
+        val rep = MessageDetail.repeats(msg(outgoing = true), emptyList())
+        assertEquals("Repeated by", rep.copyText().lines().first())
+    }
+
+    @Test
+    fun arrivalStepsNumberHopsBetweenSenderAndUs() {
+        assertEquals(listOf("↑ sender", "↓ this radio"), MessageDetail.arrivalSteps(emptyList()))
+        assertEquals(
+            listOf("↑ sender", "1. A", "2. B", "↓ this radio"),
+            MessageDetail.arrivalSteps(listOf("A", "B")),
+        )
+    }
+
+    @Test
     fun withoutARouteOnlyTheSentenceIsGiven() {
         val r = MessageDetail.arrival(msg(hops = -1), emptyList(), null, null)
         assertTrue(r.steps.isEmpty())
