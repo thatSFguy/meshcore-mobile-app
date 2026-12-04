@@ -68,9 +68,9 @@ class MessageDetailTest {
             repeater("c985" + "11".repeat(30), "13 Mile"),
         )
         val r = MessageDetail.arrival(msg(hops = 2, path = "b389c985", width = 2), contacts, null, null)
-        val lines = r.copyText().lines()
+        val lines = r.clipboardText().lines()
         assertEquals(listOf(r.summary) + r.steps, lines)
-        assertEquals(1, Regex("Arrived via").findAll(r.copyText()).count())
+        assertEquals(1, Regex("Arrived via").findAll(r.clipboardText()).count())
         assertEquals("↑ sender", lines[1])
         assertTrue("Ridge" in lines[2] && "13 Mile" in lines[3], lines.toString())
         assertEquals("↓ this radio", lines.last())
@@ -81,9 +81,9 @@ class MessageDetailTest {
         // An unknown route is still worth pasting — but its sentence does
         // not start with the title, so the title is kept as the first line.
         val r = MessageDetail.arrival(msg(hops = -1), emptyList(), null, null)
-        assertEquals(listOf("Arrived via", r.summary), r.copyText().lines())
+        assertEquals(listOf("Arrived via", r.summary), r.clipboardText().lines())
         val rep = MessageDetail.repeats(msg(outgoing = true), emptyList())
-        assertEquals("Repeated by", rep.copyText().lines().first())
+        assertEquals("Repeated by", rep.clipboardText().lines().first())
     }
 
     @Test

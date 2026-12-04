@@ -596,7 +596,7 @@ private struct MessageInfoSheet: View {
                         Text(route.title)
                         Spacer()
                         Button(routeCopied ? "Copied" : "Copy") {
-                            UIPasteboard.general.string = route.copyText()
+                            UIPasteboard.general.string = route.clipboardText()
                             routeCopied = true
                         }
                         .textCase(nil)

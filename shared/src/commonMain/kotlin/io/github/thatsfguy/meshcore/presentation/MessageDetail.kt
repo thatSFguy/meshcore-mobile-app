@@ -80,7 +80,9 @@ object MessageDetail {
          * to work out a path together). The title is left off when the
          * summary already opens with it, so "Arrived via" isn't said twice.
          */
-        fun copyText(): String = buildList {
+        // Not `copyText`: Kotlin/Native renames a `copy…` function for Swift
+        // (to `doCopyText`), which broke iOS CI on 2026-12-04.
+        fun clipboardText(): String = buildList {
             if (!summary.startsWith(title)) add(title)
             add(summary)
             addAll(steps)

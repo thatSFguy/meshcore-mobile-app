@@ -108,6 +108,44 @@ class SharedIsPlatformNeutralTest {
         )
     }
 
+    /**
+     * Objective-C reserves the `alloc`/`copy`/`mutableCopy`/`new`/`init`
+     * method families, so Kotlin/Native exports a function named that way
+     * under another name (`copyText` → `doCopyText`), and Swift calling
+     * it by its Kotlin name does not compile. Twice now: 2026-11-18
+     * (`newMessageCandidates`) and 2026-12-04 (`Route.copyText`). Both
+     * built for Android and failed only on the iOS runner, ~20 min later.
+     */
+    @Test
+    fun `no exported commonMain function is in an ObjC-reserved family`() {
+        val offenders = sourcesUnder("commonMain").flatMap { f ->
+            reservedFamilyFunctions(code(f.readText())).map { "${f.name}: $it" }
+        }
+        assertTrue(
+            offenders.isEmpty(),
+            "Kotlin/Native renames these for Swift — pick another name:\n" + offenders.joinToString("\n"),
+        )
+    }
+
+    @Test
+    fun `the reserved-family check catches the names that broke iOS`() {
+        // Positive control: the check must fire on the real offenders,
+        // or the test above passes by doing nothing.
+        assertTrue(reservedFamilyFunctions("    fun copyText(): String = \"\"").isNotEmpty())
+        assertTrue(reservedFamilyFunctions("fun newMessageCandidates(x: Int) = x").isNotEmpty())
+        assertTrue(reservedFamilyFunctions("fun Route.initAll() {}").isNotEmpty())
+        // ...and stay quiet on the names it must not touch.
+        assertTrue(reservedFamilyFunctions("private fun copyText() {}").isEmpty())
+        assertTrue(reservedFamilyFunctions("fun clipboardText() = 1").isEmpty())
+        assertTrue(reservedFamilyFunctions("fun newest() = 1").isEmpty())
+        assertTrue(reservedFamilyFunctions("fun copyright() = 1").isEmpty())
+    }
+
+    /** Non-private functions named `copy`, `copyX`, `newX`, ... (family word, then a capital). */
+    private fun reservedFamilyFunctions(code: String): List<String> =
+        Regex("""^(?!.*\bprivate\b).*\bfun\s+(?:<[^>]*>\s*)?(?:[\w.]+\.)?((?:alloc|copy|mutableCopy|new|init)(?:[A-Z_]\w*)?)\s*\(""", RegexOption.MULTILINE)
+            .findAll(code).map { it.groupValues[1] }.toList()
+
     @Test
     fun `the presentation models really did move out of androidApp`() {
         // The point of the move is that SwiftUI can reach them. If they

@@ -1325,7 +1325,7 @@ private fun ArrivalRoute(
  * A route's heading with a Copy button, its sentence, then its steps —
  * the sender first and this radio last for an arrival, so reading it
  * top-to-bottom IS the journey. Copy puts exactly what is shown on the
- * clipboard ([MessageDetail.Route.copyText]).
+ * clipboard ([MessageDetail.Route.clipboardText]).
  */
 @Composable
 private fun RouteSection(route: MessageDetail.Route) {
@@ -1335,7 +1335,7 @@ private fun RouteSection(route: MessageDetail.Route) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(route.title, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
         TextButton(onClick = {
-            clipboard.setText(AnnotatedString(route.copyText()))
+            clipboard.setText(AnnotatedString(route.clipboardText()))
             copied = true
         }) { Text(if (copied) "Copied" else "Copy") }
     }
